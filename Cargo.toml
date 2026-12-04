@@ -11,10 +11,10 @@ members = ["agent"]
 [workspace.dependencies]
 agent-client-protocol = { version = "5", features = ["stdio", "process"] }
 aho-corasick = "1"
-animist = { version = "0.8", features = ["bedrock"] }
+animist = { version = "0.9", features = ["bedrock"] }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 arc-swap = "1"
-argosy = "0.8"
+argosy = "0.9"
 async-trait = "0.1"
 barkml = "0.10"
 base64 = "0.23"
@@ -25,7 +25,7 @@ dirs = "7"
 etcetera = "0.11"
 flume = "0.12"
 futures = "0.3"
-htmd = "0.5"
+htmd = "0.7"
 http = "1"
 ignore = "0.4"
 image = "0.25"
@@ -34,13 +34,13 @@ jiff = "1"
 jsonrepair = { version = "0.1", default-features = false, features = ["serde"] }
 libc = "0.2"
 minijinja = "3"
-monty = "=1.5.0"
-monty-types = "=1.5.0"
+monty = "1.7"
+monty-types = "1.7"
 nucleo-matcher = "0.3"
 regex = "1"
 reqwest = "0.13"
 rmcp = {
-  version = "3.11",
+  version = "3.12",
   default-features = false,
   features = [
     "auth",

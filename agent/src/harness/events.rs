@@ -95,6 +95,12 @@ pub enum CraftEvent {
     },
 }
 
+/// The reason surfaces show for a retry animist announced on its own — its
+/// built-in tool-argument feedback. Every other retry reaches the surface as
+/// a [`CraftEvent::Retry`] first, carrying its own reason.
+pub const TOOL_ARGUMENT_FEEDBACK_MESSAGE: &str =
+    "model sent malformed tool arguments; asking it to re-issue";
+
 /// Why a run ended, riding the terminal [`CraftEvent::Done`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DoneReason {

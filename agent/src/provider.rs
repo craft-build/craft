@@ -60,7 +60,7 @@ pub async fn load_catalog() -> Arc<Catalog> {
 async fn refresh(path: &std::path::Path) -> Arc<Catalog> {
     let fetch = tokio::time::timeout(
         CATALOG_FETCH_BUDGET,
-        Catalog::fetch(&animist::reqwest::Client::new()),
+        Catalog::fetch(&reqwest::Client::new()),
     )
     .await;
     match fetch {

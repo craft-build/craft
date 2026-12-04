@@ -463,19 +463,19 @@ pub fn bedrock_http_error(status: u16) -> Attempt {
 }
 
 /// One failed attempt: the model's tool-call arguments failed to decode —
-/// the model-authored malformed call the recovery layer feeds back to the
-/// model as an observation instead of surfacing the run error.
-pub fn malformed_tool_arguments(id: &str) -> Attempt {
+/// the model-authored malformed call animist's built-in feedback feeds back
+/// to the model as an observation instead of surfacing the run error.
+/// `arguments` must be invalid JSON; it rides the error verbatim.
+pub fn malformed_tool_arguments(id: &str, arguments: &str) -> Attempt {
     Attempt::new(
         Vec::new(),
         Err(ProviderError::Protocol {
             source: animist::protocol::ProtocolError::OpenAI {
                 source: animist::protocol::openai::OpenAIProtocolError::DecodeToolArguments {
                     id: id.to_owned(),
-                    source: serde_json::from_str::<serde_json::Value>(
-                        "{\"command\": echo unmatched quote}",
-                    )
-                    .expect_err("fixture arguments must be invalid JSON"),
+                    arguments: arguments.to_owned(),
+                    source: serde_json::from_str::<serde_json::Value>(arguments)
+                        .expect_err("fixture arguments must be invalid JSON"),
                 },
             },
         }),
@@ -491,7 +491,7 @@ pub async fn transport_timeout() -> Attempt {
         .await
         .expect("loopback listener binds");
     let address = listener.local_addr().expect("listener reports its address");
-    let error = animist::reqwest::Client::builder()
+    let error = reqwest::Client::builder()
         .timeout(Duration::from_millis(50))
         .no_proxy()
         .build()

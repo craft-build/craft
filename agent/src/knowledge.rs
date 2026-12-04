@@ -11,14 +11,15 @@
 //! The module is named `knowledge` (not `argosy`) so it never shadows the
 //! extern crate in path resolution.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
-/// The concrete store behind the service: lazy tract embeddings + SQLite.
+/// The concrete store behind the service: animist-backed embeddings
+/// (lazy: the model loads on first embed) + SQLite.
 pub type Store = argosy::mcp::McpState<
-    argosy::index::tract::LazyTractProvider,
+    argosy::index::animist::LazyAnimistProvider,
     argosy::index::sqlite::SqliteVecStore,
 >;
 
@@ -138,9 +139,10 @@ pub fn skill_bodies(cwd: &Path) -> Vec<(String, String)> {
 }
 
 /// The process-global service. Construction mirrors argosy's `cmd_mcp`:
-/// load the user config, resolve the embedding model spec, open projects
-/// lazily through a session factory, and attach the decision endpoint
-/// provider when `decision.enabled` is set.
+/// load the user config, resolve the embedding backend (local tract model
+/// or remote server, with its cache override), open projects lazily
+/// through a session factory, and attach the decision endpoint provider
+/// when `decision.enabled` is set.
 pub struct ArgosyService {
     store: std::sync::Mutex<Option<Store>>,
     decision: Arc<dyn argosy::decision::DecisionProvider>,
@@ -154,27 +156,23 @@ fn build_store(
 ) -> Result<Store, String> {
     let default_k = config.index.mcp_default_k;
     let db_name = config.index_db_name().to_string();
-    let embed_cache: Option<PathBuf> = config.embed_cache_dir();
     let chunk_config = config.chunk_config();
     let trust = config.trust_policy();
-    let spec = argosy::index::tract::ModelSpec::from_name(config.model_name())
-        .ok_or_else(|| format!("unknown argosy embedding model `{}`", config.model_name()))?;
+    let spec = argosy::index::animist::ProviderSpec::from_config(config, config.embed_cache_dir())
+        .map_err(|err| format!("{err:#}"))?;
     // Projects open lazily by canonical root and stay cached for the
     // process lifetime; a failed reconcile degrades retrieval without
     // failing the open (mutating tools re-attempt it on every write).
     let factory: argosy::mcp::SessionFactory<
-        argosy::index::tract::LazyTractProvider,
+        argosy::index::animist::LazyAnimistProvider,
         argosy::index::sqlite::SqliteVecStore,
     > = Arc::new(move |root| {
         let context = argosy::context::ProjectContext::open_project(root)?;
         let store = argosy::index::sqlite::SqliteVecStore::open(
             argosy::pull::project_argosy_dir(root)?.join(&db_name),
         )?;
-        let mut index = argosy::index::Index::new(
-            argosy::index::tract::LazyTractProvider::new(spec, embed_cache.clone())?,
-            store,
-        )
-        .with_chunk_config(chunk_config);
+        let provider = argosy::index::animist::LazyAnimistProvider::new(spec.clone());
+        let mut index = argosy::index::Index::new(provider, store).with_chunk_config(chunk_config);
         if let Err(err) = index.reconcile(&context) {
             tracing::warn!(
                 root = %root.display(),

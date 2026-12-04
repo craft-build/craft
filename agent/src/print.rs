@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 
 use crate::cli::OutputFormat;
 use crate::error::{InvalidSnafu, Result};
-use crate::harness::{Conversation, CraftEvent, DoneReason, Event, EventStream};
+use crate::harness::{
+    Conversation, CraftEvent, DoneReason, Event, EventStream, TOOL_ARGUMENT_FEEDBACK_MESSAGE,
+};
 use crate::history::ContentBlock;
 use crate::history::ext::{self, ImageMedia};
 use crate::id::SessionRef;
@@ -240,6 +242,9 @@ struct PrintState {
     cost: Option<f64>,
     stop_reason: Option<&'static str>,
     error: Option<String>,
+    /// Set by a layer-announced `Retry`, cleared by animist's matching
+    /// `Retrying`, so a built-in one is reported once.
+    retry_announced: bool,
     out: WireOut,
 }
 
@@ -262,6 +267,7 @@ impl PrintState {
             cost: None,
             stop_reason: None,
             error: None,
+            retry_announced: false,
             out,
         }
     }
@@ -347,6 +353,7 @@ impl PrintState {
                 message,
                 delay_ms,
             }) => {
+                self.retry_announced = true;
                 self.out.emit(&RetryEvent {
                     event_type: "system",
                     subtype: "api_retry",
@@ -355,6 +362,21 @@ impl PrintState {
                     error: &message,
                     session_id: &self.session_id,
                 })?;
+            }
+            // animist announces every retry, right after the layer's own
+            // `Retry` when there was one; an unannounced one is its built-in
+            // tool-argument feedback.
+            Event::Agent(AgentEvent::Retrying { attempt }) => {
+                if !std::mem::take(&mut self.retry_announced) {
+                    self.out.emit(&RetryEvent {
+                        event_type: "system",
+                        subtype: "api_retry",
+                        attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
+                        retry_delay_ms: 0,
+                        error: TOOL_ARGUMENT_FEEDBACK_MESSAGE,
+                        session_id: &self.session_id,
+                    })?;
+                }
             }
             Event::Agent(AgentEvent::StepFinished { message, usage, .. }) => {
                 let content = self.turn_content();
@@ -780,6 +802,42 @@ mod tests {
         assert_eq!(state.result_text, "fixingdone");
         assert_eq!(state.num_turns, 2);
         assert_eq!(state.stop_reason, Some("end_turn"));
+    }
+
+    /// Every retry is reported once: the layer's `Retry` is followed by
+    /// animist's `Retrying`, and a built-in one (tool-argument feedback)
+    /// arrives alone.
+    #[test]
+    fn retries_are_reported_once_whatever_announces_them() {
+        let mut state = transcript();
+        state
+            .observe(Event::Craft(CraftEvent::Retry {
+                attempt: 1,
+                message: "rate_limit".into(),
+                delay_ms: 500,
+            }))
+            .unwrap();
+        state
+            .observe(Event::Agent(AgentEvent::Retrying { attempt: 1 }))
+            .unwrap();
+        state
+            .observe(Event::Agent(AgentEvent::Retrying { attempt: 2 }))
+            .unwrap();
+        let events = match std::mem::replace(&mut state.out, WireOut::None) {
+            WireOut::Json(events) => events,
+            _ => panic!("verbose text mode collects a JSON array"),
+        };
+        let retries: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["subtype"] == "api_retry")
+            .collect();
+        assert_eq!(retries.len(), 2, "{events:?}");
+        assert_eq!(retries[0]["attempt"], 1);
+        assert_eq!(retries[0]["error"], "rate_limit");
+        assert_eq!(retries[0]["retry_delay_ms"], 500);
+        assert_eq!(retries[1]["attempt"], 2);
+        assert_eq!(retries[1]["error"], TOOL_ARGUMENT_FEEDBACK_MESSAGE);
+        assert_eq!(retries[1]["retry_delay_ms"], 0);
     }
 
     #[test]

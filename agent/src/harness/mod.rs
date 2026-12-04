@@ -34,7 +34,9 @@ pub(crate) mod view;
 pub use approval::{Approval, ApprovalAsk, ApprovalResponder};
 pub use conversation::{Conversation, ConversationBuilder, MaxTurns, TurnSettings};
 pub use driver::{TurnOutcome, compact_between_runs, run_turn};
-pub use events::{CraftEvent, DoneReason, Event, EventSink, EventStream};
+pub use events::{
+    CraftEvent, DoneReason, Event, EventSink, EventStream, TOOL_ARGUMENT_FEEDBACK_MESSAGE,
+};
 #[cfg(test)]
 pub(crate) use guardrail::GuardrailLayer;
 pub use mode::{AgentMode, PLAN_WRITE_RESTRICTED};

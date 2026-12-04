@@ -12,6 +12,7 @@ use animist::agent::AgentEvent as RuntimeEvent;
 use animist::provider::{ModelInfo, ProviderEvent};
 
 use crate::harness::AgentMode;
+use crate::harness::TOOL_ARGUMENT_FEEDBACK_MESSAGE;
 use crate::harness::{self, CraftEvent, Event, EventStream};
 use crate::history;
 
@@ -39,14 +40,17 @@ pub(super) struct TurnCtx {
 }
 
 /// Turn-level signals shared with the session forwarder: the streamed-reply
-/// flags (so the outcome rendering knows what the user already saw) and the
+/// flags (so the outcome rendering knows what the user already saw), the
 /// generation counter the forwarder bumps once a run's terminal Done — and
-/// every event before it — has been forwarded.
+/// every event before it — has been forwarded, and the flag marking a retry
+/// the recovery layer already announced, so animist's matching `Retrying`
+/// is not announced twice.
 #[derive(Clone, Debug)]
 pub(super) struct RunSignals {
     streamed_text: Arc<AtomicBool>,
     streamed_reasoning: Arc<AtomicBool>,
     tools_started: Arc<AtomicBool>,
+    retry_announced: Arc<AtomicBool>,
     done: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
@@ -57,6 +61,7 @@ impl RunSignals {
             streamed_text: Arc::new(AtomicBool::new(false)),
             streamed_reasoning: Arc::new(AtomicBool::new(false)),
             tools_started: Arc::new(AtomicBool::new(false)),
+            retry_announced: Arc::new(AtomicBool::new(false)),
             done: Arc::new(done),
         }
     }
@@ -66,6 +71,7 @@ impl RunSignals {
         self.streamed_text.store(false, Ordering::Relaxed);
         self.streamed_reasoning.store(false, Ordering::Relaxed);
         self.tools_started.store(false, Ordering::Relaxed);
+        self.retry_announced.store(false, Ordering::Relaxed);
     }
 
     /// Whether text or reasoning already streamed this run (the reply was
@@ -288,13 +294,29 @@ impl TurnRenderer {
                 attempt,
                 message,
                 delay_ms,
-            }) => self.notice(
-                Tone::Warning,
-                format!(
-                    "retrying (attempt {attempt}): {message} — next in {:?}",
-                    std::time::Duration::from_millis(delay_ms)
-                ),
-            ),
+            }) => {
+                self.signals.retry_announced.store(true, Ordering::Relaxed);
+                self.notice(
+                    Tone::Warning,
+                    format!(
+                        "retrying (attempt {attempt}): {message} — next in {:?}",
+                        std::time::Duration::from_millis(delay_ms)
+                    ),
+                );
+            }
+            // animist announces every retry, right after the layer's own
+            // `Retry` when there was one; an unannounced one is its built-in
+            // tool-argument feedback.
+            Event::Agent(RuntimeEvent::Retrying { attempt }) => {
+                if !self.signals.retry_announced.swap(false, Ordering::Relaxed) {
+                    self.notice(
+                        Tone::Warning,
+                        format!(
+                            "retrying (attempt {attempt}): {TOOL_ARGUMENT_FEEDBACK_MESSAGE} — next in 0s"
+                        ),
+                    );
+                }
+            }
             Event::Craft(CraftEvent::AuthRequired { attempt, .. }) => self.notice(
                 Tone::Warning,
                 format!(
@@ -1088,6 +1110,30 @@ mod tests {
             text.contains("attempt 2") && text.contains("stream reset") && text.contains("1.5s"),
             "{text}"
         );
+    }
+
+    /// Every retry is announced once: the layer's `Retry` is followed by
+    /// animist's `Retrying`, and a built-in one (tool-argument feedback)
+    /// arrives alone.
+    #[test]
+    fn retries_are_announced_once_whatever_announces_them() {
+        let (renderer, mut rx) = renderer();
+        renderer.map(Event::Craft(CraftEvent::Retry {
+            attempt: 1,
+            message: "stream reset".into(),
+            delay_ms: 1500,
+        }));
+        renderer.map(Event::Agent(RuntimeEvent::Retrying { attempt: 1 }));
+        renderer.map(Event::Agent(RuntimeEvent::Retrying { attempt: 2 }));
+        let (_, first) = notice(&mut rx);
+        assert!(first.contains("stream reset"), "{first}");
+        let (tone, second) = notice(&mut rx);
+        assert_eq!(tone, Tone::Warning);
+        assert!(
+            second.contains("attempt 2") && second.contains(TOOL_ARGUMENT_FEEDBACK_MESSAGE),
+            "{second}"
+        );
+        assert!(rx.try_recv().is_err(), "one notice per retry");
     }
 
     /// An abandoned attempt closes the streaming buffer so its text stands

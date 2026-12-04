@@ -898,15 +898,32 @@ async fn overflow_body_without_a_prompt_size_leaves_the_estimator_alone() {
     );
 }
 
-// --- Malformed tool-argument feedback ---
+// --- Malformed tool-argument feedback (animist's built-in) ---
+
+/// The observations animist's built-in feedback committed: user-role
+/// observations carrying its explanation.
+async fn feedback_observations(history: &animist::history::History) -> usize {
+    history_entries(history)
+        .await
+        .iter()
+        .filter_map(|entry| entry.current())
+        .filter(|stored| {
+            stored.message().kind == animist::history::MessageKind::Observation
+                && ext::message_text(stored)
+                    .contains("was not executed because its arguments did not parse")
+        })
+        .count()
+}
 
 /// A model-authored tool call whose arguments never parsed is fed back to
-/// the model as an observation and retried: the next request carries the
-/// explanation, and a corrected call completes the turn.
+/// the model by animist's built-in feedback and the step retried: the next
+/// request carries an observation naming the call and quoting the raw
+/// arguments, and a corrected call completes the turn. The recovery layer
+/// stays out of it: the retry is animist's `Retrying`, never a craft one.
 #[tokio::test]
 async fn malformed_tool_arguments_are_fed_back_and_retried() {
     let provider = script(vec![
-        crate::testing::malformed_tool_arguments("call_1"),
+        crate::testing::malformed_tool_arguments("call_1", "{\"command\": echo unmatched quote}"),
         done_turn("recovered"),
     ]);
     let dir = tempfile::tempdir().unwrap();
@@ -917,53 +934,59 @@ async fn malformed_tool_arguments_are_fed_back_and_retried() {
         "{outcome:?}"
     );
     assert_eq!(provider.requests().len(), 2);
-    // The retried request tells the model which call failed and why.
+    // The retried request tells the model which call failed and what it sent.
     let retry_message = provider.requests()[1]
         .messages
         .iter()
         .flat_map(|message| &message.content)
         .find_map(|block| match block {
-            animist::history::ContentBlock::Text { text } if text.contains("not valid JSON") => {
+            animist::history::ContentBlock::Text { text }
+                if text.contains("Tool call `call_1` was not executed") =>
+            {
                 Some(text.clone())
             }
             _ => None,
         })
         .expect("the retry carries the feedback observation");
     assert!(
-        retry_message.contains("call_1"),
-        "the feedback names the failing call: {retry_message}"
+        retry_message.contains("echo unmatched quote"),
+        "the feedback quotes the raw arguments: {retry_message}"
     );
-    // The observation is committed as a marker the history can identify.
-    let observations = history_entries(&conversation.history())
-        .await
+    assert_eq!(feedback_observations(&conversation.history()).await, 1);
+    let events = events_until_done(&mut stream).await;
+    let retries: Vec<u64> = events
         .iter()
-        .filter_map(|entry| entry.current())
-        .filter(|stored| marker::is(stored, marker::TOOL_ARGUMENTS))
-        .count();
-    assert_eq!(observations, 1);
-    let retries: Vec<u32> = events_until_done(&mut stream)
-        .await
-        .into_iter()
         .filter_map(|event| match event {
-            Event::Craft(crate::harness::CraftEvent::Retry { attempt, .. }) => Some(attempt),
+            Event::Agent(AgentEvent::Retrying { attempt }) => Some(*attempt),
             _ => None,
         })
         .collect();
     assert_eq!(retries, vec![1]);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            Event::Craft(crate::harness::CraftEvent::Retry { .. })
+        )),
+        "a model-authored failure never reaches the craft retry policy"
+    );
 }
 
-/// The feedback budget bounds the loop: a model that keeps emitting
-/// invalid JSON surfaces the error after MAX_TOOL_ARGUMENT_FEEDBACK
-/// recoveries instead of looping on observations.
+/// The feedback budget bounds the loop: animist's `max_tool_argument_feedback`
+/// (left at its default of 2) feeds the first two malformed calls back; the
+/// third surfaces the error, which the recovery layer propagates instead of
+/// classifying — these raw arguments spell "timeout", which the string
+/// classifier would otherwise retry with a backoff.
 #[tokio::test]
 async fn persistent_malformed_tool_arguments_surface_the_error() {
+    // Unterminated JSON whose text names a transient failure.
+    let raw = "{\"timeout\": 30, \"command\": echo unmatched";
     let provider = script(vec![
-        crate::testing::malformed_tool_arguments("call_1"),
-        crate::testing::malformed_tool_arguments("call_2"),
-        crate::testing::malformed_tool_arguments("call_3"),
+        crate::testing::malformed_tool_arguments("call_1", raw),
+        crate::testing::malformed_tool_arguments("call_2", raw),
+        crate::testing::malformed_tool_arguments("call_3", raw),
     ]);
     let dir = tempfile::tempdir().unwrap();
-    let (conversation, _stream) = workspace_conversation(&dir, &provider).await;
+    let (conversation, mut stream) = workspace_conversation(&dir, &provider).await;
     let outcome = run_turn(&conversation, "go").await;
     let TurnOutcome::Failed(reason) = &outcome else {
         panic!("expected failure, got {outcome:?}");
@@ -972,13 +995,20 @@ async fn persistent_malformed_tool_arguments_surface_the_error() {
         reason.contains("Invalid arguments for tool call call_3"),
         "the surfaced error names the final malformed call: {reason}"
     );
-    // Two feedback recoveries, then the third failure propagates.
+    // Two feedback retries, then the third failure propagates.
     assert_eq!(provider.requests().len(), 3);
-    let observations = history_entries(&conversation.history())
-        .await
+    assert_eq!(feedback_observations(&conversation.history()).await, 2);
+    let events = events_until_done(&mut stream).await;
+    let retries = events
         .iter()
-        .filter_map(|entry| entry.current())
-        .filter(|stored| marker::is(stored, marker::TOOL_ARGUMENTS))
+        .filter(|event| matches!(event, Event::Agent(AgentEvent::Retrying { .. })))
         .count();
-    assert_eq!(observations, 2);
+    assert_eq!(retries, 2);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            Event::Craft(crate::harness::CraftEvent::Retry { .. })
+        )),
+        "the exhausted-budget failure must surface, not back off or fail over"
+    );
 }
