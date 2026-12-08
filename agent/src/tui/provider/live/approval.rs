@@ -54,6 +54,7 @@ impl ApprovalResponder for ApprovalGate {
         let arguments = ask.input.clone();
         let scopes = ask.scopes.to_vec();
         let low_risk = ask.low_risk;
+        let after_review = ask.review.is_some();
         let park = self.park.clone();
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
@@ -87,7 +88,13 @@ impl ApprovalResponder for ApprovalGate {
                 state: crate::tui::provider::CallState::Running,
             }));
             let _ = tx.send(AgentEvent::StatusChanged(Status::WaitingApproval));
-            let (files, commands) = display_context(&name, &arguments, &scopes);
+            let (files, mut commands) = display_context(&name, &arguments, &scopes);
+            if after_review
+                && name == "bash"
+                && let Some(command) = arguments.get("command").and_then(serde_json::Value::as_str)
+            {
+                commands = command.lines().map(str::to_owned).collect();
+            }
             // Register before emitting: an answer racing in on event receipt
             // must find the oneshot already parked.
             let (decision_tx, mut decision_rx) = oneshot::channel();
@@ -226,6 +233,7 @@ mod tests {
             input,
             scopes,
             low_risk: false,
+            review: None,
         }
     }
 
@@ -355,6 +363,28 @@ mod tests {
             }
         }
         assert!(resolved, "no PermissionResolved event");
+    }
+
+    #[tokio::test]
+    async fn review_escalation_shows_the_original_shell_lines() {
+        let (gate, park, mut rx, _cell) = gate();
+        let pending = tokio::spawn(async move {
+            let input = serde_json::json!({"command": "echo first &&\necho second"});
+            let scopes = vec!["echo first".to_string(), "echo second".to_string()];
+            let mut ask = bash_ask("t1", &input, &scopes);
+            ask.review = Some("auto-review: requires a user decision");
+            gate.ask(ask).await
+        });
+        wait_parked(&park).await;
+        let commands = loop {
+            if let AgentEvent::PermissionRequest { id, commands, .. } = rx.recv().await.unwrap() {
+                assert_eq!(id, "t1");
+                break commands;
+            }
+        };
+        assert_eq!(commands, ["echo first &&", "echo second"]);
+        decide(&park, "t1".into(), PermissionAnswer::AllowOnce).await;
+        assert!(matches!(pending.await.unwrap(), Approval::Allow { .. }));
     }
 
     /// A re-arm (the next turn storing a fresh cancellation) must not

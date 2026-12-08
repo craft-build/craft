@@ -23,7 +23,11 @@ pub struct HeadlessGate;
 impl ApprovalResponder for HeadlessGate {
     fn ask(&self, ask: ApprovalAsk<'_>) -> crate::harness::BoxFuture<Approval> {
         let tool = ToolKey::parse(ask.name);
-        let message = headless_deny_message(&tool, ask.scopes);
+        let message = if ask.review.is_some() {
+            PermissionError::new(&tool.to_string(), ask.scopes).to_string()
+        } else {
+            headless_deny_message(&tool, ask.scopes)
+        };
         Box::pin(async move {
             Approval::Deny {
                 message,

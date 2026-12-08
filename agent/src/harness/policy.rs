@@ -118,9 +118,7 @@ impl PolicyLayer {
         }
     }
 
-    /// Auto-review path for a `NeedsPrompt` decision: one locked-down
-    /// review answers the prompt for this call and reports back to the model.
-    /// Progress and verdict ride the conversation event sink.
+    /// Returns why auto-review couldn't clear the call, or `None` to allow it.
     async fn auto_review(
         &self,
         reviewer: &Reviewer,
@@ -128,24 +126,20 @@ impl PolicyLayer {
         id: &str,
         scopes: &[String],
         script: Option<&str>,
-    ) -> ToolDecision {
+    ) -> Option<String> {
         self.sink.craft(CraftEvent::AutoReviewStart {
             id: id.to_owned(),
             tool: tool.to_string(),
             scopes: scopes.to_vec(),
         });
         let reviewed = reviewer(tool.to_string(), scopes.to_vec(), script.map(str::to_owned)).await;
-        let (allow, verdict, risk, rationale) = match &reviewed {
+        let (verdict, risk, rationale) = match &reviewed {
             Ok(decision) => (
-                decision.verdict == Verdict::Allow,
                 decision.verdict.as_str().to_owned(),
                 decision.risk.as_str().to_owned(),
                 decision.rationale.clone(),
             ),
-            // `verdict = "failed"` marks the fail-closed path: nothing was
-            // reviewed, so no rule is recorded and surfaces render the
-            // failure line instead of a verdict.
-            Err(err) => (false, "failed".to_owned(), String::new(), err.guidance()),
+            Err(err) => ("failed".to_owned(), String::new(), err.guidance()),
         };
         self.sink.craft(CraftEvent::AutoReviewDecision {
             id: id.to_owned(),
@@ -155,15 +149,13 @@ impl PolicyLayer {
             risk,
             rationale: rationale.clone(),
         });
-        if allow {
-            return ToolDecision::Run;
+        match reviewed {
+            Ok(decision) if decision.verdict == Verdict::Allow => None,
+            Ok(_) => Some(format!("auto-review: {rationale}")),
+            Err(_) => Some(format!(
+                "auto-review failed without reaching a verdict: {rationale}"
+            )),
         }
-        let explanation = match reviewed {
-            Ok(_) => format!("auto-review: {rationale}"),
-            Err(_) => format!("auto-review failed without reaching a verdict: {rationale}"),
-        };
-        let denial = PermissionError::new(&tool.to_string(), scopes);
-        Self::respond(format!("{denial}\nThe tool did not run. {explanation}"))
     }
 
     /// The rules → auto-review/responder pass. Returns the decision to map
@@ -209,7 +201,7 @@ impl PolicyLayer {
                         reason: format!("Invalid arguments for `{name}`: {error}"),
                     }));
                 }
-                let decision = if inputs.permissions.is_auto_review()
+                let review = if inputs.permissions.is_auto_review()
                     && let Some(reviewer) = &inputs.reviewer
                 {
                     // Review the original shell syntax when a scope would lose context.
@@ -223,42 +215,53 @@ impl PolicyLayer {
                                     || command.trim().contains('\n')
                                     || !matches!(scopes.as_slice(), [scope] if scope == command.trim()))
                         });
-                    self.auto_review(reviewer, &tool, &display_id, &scopes, script)
-                        .await
+                    let reason = self
+                        .auto_review(reviewer, &tool, &display_id, &scopes, script)
+                        .await;
+                    if reason.is_none() {
+                        return Ok(None);
+                    }
+                    reason
                 } else {
-                    let ask = ApprovalAsk {
+                    None
+                };
+                let answer = inputs
+                    .responder
+                    .ask(ApprovalAsk {
                         id: &display_id,
                         name,
                         parent_call_id: context.parent_call_id,
                         input: &call.input,
                         scopes: &scopes,
-                        low_risk,
-                    };
-                    match inputs.responder.ask(ask).await {
-                        Approval::Stop { reason } => ToolDecision::Stop { reason },
-                        Approval::Allow { remember } => {
-                            if let Some(answer) = remember {
-                                Self::record_answer(&inputs.permissions, &tool, &scopes, &answer);
-                            }
-                            // Allowed: the plan gate decides next.
-                            ToolDecision::Run
+                        low_risk: low_risk && review.is_none(),
+                        review: review.as_deref(),
+                    })
+                    .await;
+                match answer {
+                    Approval::Allow { remember } => {
+                        if let Some(answer) = remember {
+                            Self::record_answer(&inputs.permissions, &tool, &scopes, &answer);
                         }
-                        Approval::Deny { message, remember } => {
-                            if let Some(answer) = remember {
-                                Self::record_answer(&inputs.permissions, &tool, &scopes, &answer);
-                            }
-                            Self::respond(message)
-                        }
+                        Ok(None)
                     }
-                };
-                if !matches!(decision, ToolDecision::Run) {
-                    self.guardrails.mark_answered(&call.id);
+                    Approval::Deny {
+                        mut message,
+                        remember,
+                    } => {
+                        if let Some(answer) = remember {
+                            Self::record_answer(&inputs.permissions, &tool, &scopes, &answer);
+                        }
+                        if let Some(reason) = review {
+                            message.push_str(&format!("\nThe tool did not run. {reason}"));
+                        }
+                        self.guardrails.mark_answered(&call.id);
+                        Ok(Some(Self::respond(message)))
+                    }
+                    Approval::Stop { reason } => {
+                        self.guardrails.mark_answered(&call.id);
+                        Ok(Some(ToolDecision::Stop { reason }))
+                    }
                 }
-                Ok(if matches!(decision, ToolDecision::Run) {
-                    None
-                } else {
-                    Some(decision)
-                })
             }
         }
     }
@@ -1055,6 +1058,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_review_rejection_asks_for_a_decision_on_the_same_call() {
+        struct Decide {
+            target: PathBuf,
+            allow: bool,
+        }
+        impl ApprovalResponder for Decide {
+            fn ask(&self, ask: ApprovalAsk<'_>) -> crate::harness::BoxFuture<Approval> {
+                assert!(!self.target.exists(), "the tool ran before approval");
+                assert_eq!(ask.id, "bash");
+                assert_eq!(ask.input["command"], "touch review-marker");
+                assert_eq!(ask.review, Some("auto-review: local read-only build"));
+                let allow = self.allow;
+                Box::pin(async move {
+                    if allow {
+                        Approval::Allow {
+                            remember: Some(PermissionAnswer::AllowOnce),
+                        }
+                    } else {
+                        Approval::Deny {
+                            message: "user said not to create this file".into(),
+                            remember: None,
+                        }
+                    }
+                })
+            }
+        }
+        for allow in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("review-marker");
+            let permissions = manager(dir.path());
+            permissions.set_auto_review(true);
+            let (conversation, _stream) = conversation_over(
+                &dir,
+                Arc::clone(&permissions),
+                Arc::new(Decide {
+                    target: target.clone(),
+                    allow,
+                }),
+                Some(scripted_reviewer(
+                    Verdict::Deny,
+                    Arc::new(AtomicUsize::new(0)),
+                )),
+                call_then_done(
+                    "bash",
+                    serde_json::json!({"command": "touch review-marker"}),
+                ),
+            )
+            .await;
+            let outcome = run_one_turn(&conversation).await;
+            assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
+            assert_eq!(target.exists(), allow);
+            assert!(permissions.session_rules_snapshot().is_empty());
+            if !allow {
+                let results = result_texts(&conversation).await;
+                assert!(results[0].1.contains("user said not to create this file"));
+                assert!(results[0].1.contains("auto-review: local read-only build"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn auto_review_failure_fails_closed_without_recording() {
         let dir = tempfile::tempdir().unwrap();
         let permissions = manager(dir.path());
@@ -1149,10 +1213,11 @@ mod tests {
         permissions.set_auto_review(true);
         deny_rule(&permissions, ToolKey::native("write"));
         let calls = Arc::new(AtomicUsize::new(0));
+        let responder = Arc::new(AllowAll::default());
         let (conversation, _stream) = conversation_over(
             &dir,
             Arc::clone(&permissions),
-            Arc::new(crate::headless::HeadlessGate),
+            responder.clone(),
             Some(scripted_reviewer(Verdict::Allow, Arc::clone(&calls))),
             call_then_done(
                 "write",
@@ -1162,6 +1227,8 @@ mod tests {
         .await;
         let outcome = run_one_turn(&conversation).await;
         assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
+        assert_eq!(responder.asks.load(Ordering::SeqCst), 0);
+        assert!(!dir.path().join("blocked.rs").exists());
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,

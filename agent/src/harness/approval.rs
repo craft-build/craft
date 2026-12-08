@@ -29,6 +29,8 @@ pub struct ApprovalAsk<'a> {
     /// The call carries a server-declared read-only hint and no destructive
     /// hint: the interaction may phrase the ask in a low-risk tone.
     pub low_risk: bool,
+    /// Why automated review did not clear this call, if it was attempted.
+    pub review: Option<&'a str>,
 }
 
 /// What the interaction produced: allow, deny or stop, plus the "remember"

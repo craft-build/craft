@@ -76,12 +76,18 @@ pub(super) fn permission_request(
     name: &str,
     arguments: &serde_json::Value,
     scopes: &[String],
+    review: Option<&str>,
 ) -> RequestPermissionRequest {
+    let mut detail = scopes.join("\n");
+    if let Some(reason) = review {
+        detail.push_str("\n\n");
+        detail.push_str(reason);
+    }
     let mut fields = ToolCallUpdateFields::new()
         .title(tool_title(name, arguments))
         .status(ToolCallStatus::Pending)
         .content(vec![ToolCallContent::Content(Content::new(
-            ContentBlock::Text(TextContent::new(scopes.join("\n"))),
+            ContentBlock::Text(TextContent::new(detail)),
         ))]);
     fields.name = Some(name.to_owned());
     fields.raw_input = Some(arguments.clone());
@@ -131,6 +137,7 @@ impl ApprovalResponder for AcpPermissionGate {
         let name = ask.name.to_owned();
         let input = ask.input.clone();
         let scopes = ask.scopes.to_vec();
+        let review = ask.review.map(str::to_owned);
         let tool = crate::permissions::ToolKey::parse(&name);
         let connection = self.connection.clone();
         let session_id = self.session_id.clone();
@@ -146,7 +153,8 @@ impl ApprovalResponder for AcpPermissionGate {
                     reason: "cancelled by client".into(),
                 };
             }
-            let request = permission_request(&session_id, &id, &name, &input, &scopes);
+            let request =
+                permission_request(&session_id, &id, &name, &input, &scopes, review.as_deref());
             // Dropping the sent request on cancel asks the client to cancel it.
             let sent = connection.send_request(request);
             tokio::select! {

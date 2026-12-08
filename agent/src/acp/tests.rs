@@ -628,6 +628,7 @@ fn permission_request_carries_the_call_and_scopes() {
         "edit",
         &serde_json::json!({"path": "a.rs", "old_string": "x", "new_string": "y"}),
         &["/tmp/proj/a.rs".to_string()],
+        Some("auto-review: replaces a configuration value"),
     );
     assert_eq!(request.session_id.0.as_ref(), "s1");
     assert_eq!(request.tool_call.tool_call_id.0.as_ref(), "call-1");
@@ -635,6 +636,10 @@ fn permission_request_carries_the_call_and_scopes() {
     assert_eq!(request.options.len(), 4);
     let json = serde_json::to_value(&request).unwrap();
     assert_eq!(json["options"][0]["optionId"], "allow_once");
+    assert!(
+        json.to_string()
+            .contains("auto-review: replaces a configuration value")
+    );
 }
 
 #[test]

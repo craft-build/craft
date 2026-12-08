@@ -375,10 +375,7 @@ impl TurnRenderer {
                 ..
             }) => {
                 let (tone, text) = if verdict == "failed" {
-                    (
-                        Tone::Danger,
-                        format!("auto-review failed closed: {rationale}"),
-                    )
+                    (Tone::Danger, format!("auto-review failed: {rationale}"))
                 } else {
                     (
                         if verdict == "allow" {
@@ -931,7 +928,7 @@ mod tests {
         };
         assert_eq!(id, "t2");
         assert_eq!(tone, Tone::Danger);
-        assert_eq!(text, "auto-review failed closed: timed out");
+        assert_eq!(text, "auto-review failed: timed out");
     }
 
     fn tool_finished_event(id: &str, name: &str, is_error: bool) -> Event {
