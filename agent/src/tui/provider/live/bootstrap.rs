@@ -133,6 +133,11 @@ impl CraftProvider {
         if let Some(note) = env.sandbox_note {
             notes.push(note);
         }
+        if permissions.is_auto_review()
+            && let Some(note) = crate::auto_review::fallback_note()
+        {
+            notes.push(note);
+        }
         if !env.mcp_errors.is_empty() {
             notes.push(format!("mcp: {}", env.mcp_errors));
         }

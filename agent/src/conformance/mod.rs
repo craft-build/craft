@@ -1082,7 +1082,7 @@ async fn the_print_path_persists_its_entries() {
     assert_eq!(server.request_count(), 1);
 }
 
-/// The auto-review LLM path (decision endpoint disabled) round-trips
+/// The auto-review LLM path (decision provider disabled) round-trips
 /// through the Bedrock provider: one no-tools request on the model's own
 /// protocol, the reviewer system prompt, and a scripted verdict parsed
 /// into a decision.

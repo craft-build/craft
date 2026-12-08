@@ -149,7 +149,7 @@ impl PolicyLayer {
             // `verdict = "failed"` marks the fail-closed path: nothing was
             // reviewed, so no rule is recorded and surfaces render the
             // failure line instead of a verdict.
-            Err(err) => (false, "failed".to_owned(), String::new(), err.to_string()),
+            Err(err) => (false, "failed".to_owned(), String::new(), err.guidance()),
         };
         if reviewed.is_ok() {
             permissions.apply_auto_review(tool, scopes, allow);
@@ -1005,6 +1005,43 @@ mod tests {
                 Event::Craft(crate::harness::CraftEvent::AutoReviewDecision { verdict, .. })
                     if verdict == "failed"))
         );
+    }
+
+    #[tokio::test]
+    async fn auto_review_failure_renders_the_error_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let permissions = manager(dir.path());
+        permissions.set_auto_review(true);
+        let reviewer: Reviewer = Arc::new(move |_tool, _scopes| {
+            let error = crate::auto_review::ReviewError::Decision {
+                source: Box::new(argosy::error::Error::ModelNotDownloaded {
+                    model: "laya".into(),
+                    cache: "/cache".into(),
+                }),
+            };
+            Box::pin(async move { Err(error) })
+        });
+        let (conversation, _stream) = conversation_over(
+            &dir,
+            Arc::clone(&permissions),
+            Arc::new(crate::headless::HeadlessGate),
+            Some(reviewer),
+            call_then_done("bash", serde_json::json!({"command": "cargo build"})),
+        )
+        .await;
+        let outcome = run_one_turn(&conversation).await;
+        assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
+        let results = result_texts(&conversation).await;
+        assert!(
+            results[0].1.contains("argosy models pull laya"),
+            "{}",
+            results[0].1
+        );
+        // A failed review decides nothing, so no rule is recorded.
+        assert!(!matches!(
+            permissions.check(&ToolKey::native("bash"), &["cargo build".to_string()]),
+            crate::permissions::PermissionCheck::Denied
+        ));
     }
 
     /// Allowed and Denied both short-circuit before the reviewer.

@@ -182,7 +182,8 @@ pub struct Cli {
     #[arg(long, alias = "dangerously-skip-permissions")]
     pub yolo: bool,
 
-    /// Auto-decide permission prompts with an LLM reviewer instead of asking
+    /// Auto-decide permission prompts with the configured decision provider
+    /// instead of asking
     #[arg(short = 'A', long)]
     pub auto_review: bool,
 
@@ -1240,6 +1241,10 @@ pub(crate) async fn run_headless_query_with(
     if let Some(note) = &env.sandbox_note {
         eprintln!("{note}");
     }
+    let auto_review = wants_auto_review(q.policy, &env.permissions);
+    if auto_review && let Some(note) = crate::auto_review::fallback_note() {
+        eprintln!("{note}");
+    }
     match q.policy {
         PermissionPolicy::Standard => {}
         PermissionPolicy::Yolo => env.permissions.set_yolo(true),
@@ -1252,7 +1257,7 @@ pub(crate) async fn run_headless_query_with(
     if let Some(mcp) = env.workspace.mcp() {
         env.permissions.sync_mcp_annotations(&mcp);
     }
-    let reviewer = wants_auto_review(q.policy, &env.permissions)
+    let reviewer = auto_review
         .then(|| crate::auto_review::reviewer_for(model.clone(), config.agent.prompt_format));
     let mut policy = crate::harness::PolicyLayerInputs::new(
         Arc::clone(&env.permissions),

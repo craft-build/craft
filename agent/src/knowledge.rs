@@ -141,13 +141,33 @@ pub fn skill_bodies(cwd: &Path) -> Vec<(String, String)> {
 /// The process-global service. Construction mirrors argosy's `cmd_mcp`:
 /// load the user config, resolve the embedding backend (local tract model
 /// or remote server, with its cache override), open projects lazily
-/// through a session factory, and attach the decision endpoint provider
-/// when `decision.enabled` is set.
+/// through a session factory, and attach the decision provider
+/// (Jev-compatible endpoint or in-process tract model) when
+/// `decision.enabled` is set.
 pub struct ArgosyService {
     store: std::sync::Mutex<Option<Store>>,
     decision: Arc<dyn argosy::decision::DecisionProvider>,
+    decision_note: Option<String>,
     code: Arc<argosy::codetools::CodeTools>,
     init_error: Option<String>,
+}
+
+/// Build the configured decision provider. A failed construction disables
+/// decisions for the process and records why, so auto-review can name the
+/// fallback.
+fn decision_provider(
+    config: &argosy::config::DecisionConfig,
+) -> (Arc<dyn argosy::decision::DecisionProvider>, Option<String>) {
+    match argosy::decision::provider_from_config(config) {
+        Ok(provider) => (Arc::from(provider), None),
+        Err(err) => {
+            tracing::warn!(error = %err, "argosy decision provider disabled");
+            (
+                Arc::new(argosy::decision::Disabled),
+                Some(format!("{err:#}")),
+            )
+        }
+    }
 }
 
 fn build_store(
@@ -214,15 +234,12 @@ fn build_code_tools(
 impl ArgosyService {
     fn new() -> Self {
         let config = argosy::config::Config::load();
-        let decision: Arc<dyn argosy::decision::DecisionProvider> = match &config {
-            Ok(config) => match argosy::decision::provider_from_config(&config.decision) {
-                Ok(provider) => Arc::from(provider),
-                Err(err) => {
-                    tracing::warn!(error = %err, "argosy decision provider disabled");
-                    Arc::new(argosy::decision::Disabled)
-                }
-            },
-            Err(_) => Arc::new(argosy::decision::Disabled),
+        let (decision, decision_note) = match &config {
+            Ok(config) => decision_provider(&config.decision),
+            Err(_) => (
+                Arc::new(argosy::decision::Disabled) as Arc<dyn argosy::decision::DecisionProvider>,
+                None,
+            ),
         };
         match config {
             Ok(config) => {
@@ -231,6 +248,7 @@ impl ArgosyService {
                     Ok(store) => Self {
                         store: std::sync::Mutex::new(Some(store)),
                         decision,
+                        decision_note,
                         code,
                         init_error: None,
                     },
@@ -239,6 +257,7 @@ impl ArgosyService {
                         Self {
                             store: std::sync::Mutex::new(None),
                             decision,
+                            decision_note,
                             code,
                             init_error: Some(err),
                         }
@@ -251,6 +270,7 @@ impl ArgosyService {
                 Self {
                     store: std::sync::Mutex::new(None),
                     decision,
+                    decision_note,
                     code: Arc::new(argosy::codetools::CodeTools::default()),
                     init_error: Some(err),
                 }
@@ -278,10 +298,16 @@ impl ArgosyService {
         })
     }
 
-    /// The configured decision endpoint provider (a `Disabled` no-op when
+    /// The configured decision provider (a `Disabled` no-op when
     /// `decision.enabled` is unset). Shared with the auto-approval gate.
     pub fn decision(&self) -> Arc<dyn argosy::decision::DecisionProvider> {
         self.decision.clone()
+    }
+
+    /// Why the configured decision provider could not be built, when it
+    /// could not be.
+    pub fn decision_note(&self) -> Option<&str> {
+        self.decision_note.as_deref()
     }
 
     /// Why the store failed to initialize, when it did.
@@ -863,6 +889,20 @@ mod tests {
         assert!(is_argosy_tool("inspect"));
         assert!(!is_argosy_tool("nope"));
         assert!(!is_argosy_tool("argosy__search"));
+    }
+
+    #[test]
+    fn a_failed_decision_provider_is_disabled_with_a_note() {
+        let config = argosy::config::DecisionConfig {
+            enabled: true,
+            provider: argosy::config::DecisionProviderConfig::Jev,
+            endpoint: None,
+            ..Default::default()
+        };
+        let (decision, note) = decision_provider(&config);
+        assert!(!decision.is_enabled());
+        let note = note.expect("a failed provider records why");
+        assert!(note.contains("endpoint"), "{note}");
     }
 
     #[test]
