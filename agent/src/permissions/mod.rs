@@ -741,22 +741,6 @@ impl PermissionManager {
         self.auto_review.load(Ordering::Relaxed)
     }
 
-    /// Persist an auto-review decision as session rules covering the exact
-    /// scopes reviewed. Returns the `allow` flag for callers chaining it
-    /// straight into a run/skip decision. Unlike [`Self::apply_decision`],
-    /// scopes are not generalized — the reviewer only saw the literal scopes.
-    pub fn apply_auto_review(&self, tool: &ToolKey, scopes: &[String], allow: bool) -> bool {
-        let effect = if allow { Effect::Allow } else { Effect::Deny };
-        for s in scopes {
-            self.add_session_rule(PermissionRule {
-                tool: tool.clone(),
-                scope: Some(s.clone()),
-                effect,
-            });
-        }
-        allow
-    }
-
     pub fn add_session_rule(&self, rule: PermissionRule) {
         let mut rules = self.session_rules();
         let exists = rules

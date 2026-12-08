@@ -119,13 +119,11 @@ impl PolicyLayer {
     }
 
     /// Auto-review path for a `NeedsPrompt` decision: one locked-down
-    /// review answers the prompt and reports back to the model. Only scope
-    /// verdicts can be recorded as session rules. Progress and verdict ride
-    /// the conversation event sink.
+    /// review answers the prompt for this call and reports back to the model.
+    /// Progress and verdict ride the conversation event sink.
     async fn auto_review(
         &self,
         reviewer: &Reviewer,
-        permissions: &PermissionManager,
         tool: &ToolKey,
         id: &str,
         scopes: &[String],
@@ -149,10 +147,6 @@ impl PolicyLayer {
             // failure line instead of a verdict.
             Err(err) => (false, "failed".to_owned(), String::new(), err.guidance()),
         };
-        // A verdict on an entire script does not authorize or deny its pieces.
-        if script.is_none() && reviewed.is_ok() {
-            permissions.apply_auto_review(tool, scopes, allow);
-        }
         self.sink.craft(CraftEvent::AutoReviewDecision {
             id: id.to_owned(),
             tool: tool.to_string(),
@@ -223,15 +217,8 @@ impl PolicyLayer {
                                     || command.trim().contains('\n')
                                     || !matches!(scopes.as_slice(), [scope] if scope == command.trim()))
                         });
-                    self.auto_review(
-                        reviewer,
-                        &inputs.permissions,
-                        &tool,
-                        &display_id,
-                        &scopes,
-                        script,
-                    )
-                    .await
+                    self.auto_review(reviewer, &tool, &display_id, &scopes, script)
+                        .await
                 } else {
                     let ask = ApprovalAsk {
                         id: &display_id,
@@ -911,12 +898,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_review_allow_runs_and_records_a_session_rule() {
+    async fn auto_review_allow_runs_without_preapproving_the_next_call() {
         let dir = tempfile::tempdir().unwrap();
         let permissions = manager(dir.path());
         permissions.set_auto_review(true);
         let calls = Arc::new(AtomicUsize::new(0));
-        let args = serde_json::json!({"command": "cargo build"});
+        let args = serde_json::json!({"command": "echo ran >> review-marker"});
         let turns = vec![
             crate::testing::tool_turn(vec![("t1".into(), "bash".into(), args.clone())]),
             crate::testing::tool_turn(vec![("t2".into(), "bash".into(), args.clone())]),
@@ -932,8 +919,10 @@ mod tests {
         .await;
         let outcome = run_one_turn(&conversation).await;
         assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
-        // The recorded rule answers the second call without the reviewer.
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The guardrail may deduplicate an identical tool call after approval.
+        assert!(dir.path().join("review-marker").exists());
+        assert!(permissions.session_rules_snapshot().is_empty());
         // The review rides the conversation events: start, then verdict.
         let events = events_until_done(&mut stream).await;
         assert!(events.iter().any(|event| matches!(
@@ -983,11 +972,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_review_deny_reports_rationale_and_sticks() {
+    async fn auto_review_deny_reports_rationale_without_blocking_the_next_call() {
         let dir = tempfile::tempdir().unwrap();
         let permissions = manager(dir.path());
         permissions.set_auto_review(true);
-        let args = serde_json::json!({"command": "rm -rf /"});
+        let args = serde_json::json!({"command": "touch review-marker"});
+        let calls = Arc::new(AtomicUsize::new(0));
         let turns = vec![
             crate::testing::tool_turn(vec![("t1".into(), "bash".into(), args.clone())]),
             crate::testing::tool_turn(vec![("t2".into(), "bash".into(), args.clone())]),
@@ -997,32 +987,24 @@ mod tests {
             &dir,
             Arc::clone(&permissions),
             Arc::new(crate::headless::HeadlessGate),
-            Some(scripted_reviewer(
-                Verdict::Deny,
-                Arc::new(AtomicUsize::new(0)),
-            )),
+            Some(scripted_reviewer(Verdict::Deny, Arc::clone(&calls))),
             turns,
         )
         .await;
         let outcome = run_one_turn(&conversation).await;
         assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
         let results = result_texts(&conversation).await;
-        assert!(
-            results
-                .first()
-                .is_some_and(|(_, text)| text.contains("auto-review: local read-only build")),
-            "{results:?}"
-        );
-        // The verdict became a session rule: the sibling is denied outright,
-        // never reaching the reviewer's wording again.
-        assert!(
-            results[1]
-                .1
-                .starts_with(crate::permissions::PERMISSION_DENIED_PREFIX)
-                && !results[1].1.contains("auto-review"),
-            "{}",
-            results[1].1
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(results.len(), 2);
+        for (_, text) in results {
+            assert!(text.starts_with(crate::permissions::PERMISSION_DENIED_PREFIX));
+            assert!(
+                text.contains("auto-review: local read-only build"),
+                "{text}"
+            );
+        }
+        assert!(!dir.path().join("review-marker").exists());
+        assert!(permissions.session_rules_snapshot().is_empty());
     }
 
     #[tokio::test]

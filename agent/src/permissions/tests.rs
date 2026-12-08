@@ -76,27 +76,6 @@ fn auto_review_toggles_and_forks() {
 }
 
 #[test]
-fn apply_auto_review_allow_records_allow_rule() {
-    let mgr = mgr_with(std::env::temp_dir().as_ref(), Vec::new());
-    let tool = ToolKey::native("write");
-    let scopes = vec!["/tmp/a".to_string()];
-    assert!(mgr.apply_auto_review(&tool, &scopes, true));
-    assert!(
-        matches!(mgr.check(&tool, &scopes), PermissionCheck::Allowed),
-        "an allow decision must not prompt again"
-    );
-}
-
-#[test]
-fn apply_auto_review_deny_blocks_later_calls() {
-    let mgr = mgr_with(std::env::temp_dir().as_ref(), Vec::new());
-    let tool = ToolKey::native("bash");
-    let scopes = vec!["rm -rf /".to_string()];
-    assert!(!mgr.apply_auto_review(&tool, &scopes, false));
-    assert!(matches!(mgr.check(&tool, &scopes), PermissionCheck::Denied));
-}
-
-#[test]
 fn check_multi_force_prompt_skips_allow_rules() {
     let mgr = mgr_with(
         Path::new("/tmp"),
@@ -640,9 +619,7 @@ fn task_explicit_tool_default_wins_over_builtin_allow() {
 
 /// `batch` is a builtin allow for the same reason `task` is: every child
 /// call passes through this gate individually, so the wrapper grants
-/// nothing. Without it, auto-review sees only `Tool: batch / scopes: *`,
-/// denies under fail-closed, and `apply_auto_review` turns that one blind
-/// verdict into a session-wide deny rule.
+/// nothing.
 #[test]
 fn batch_is_allowed_by_default() {
     let args = serde_json::json!({"tool_calls": [
@@ -655,9 +632,8 @@ fn batch_is_allowed_by_default() {
     let mgr = PermissionManager::new(PermissionsConfig::default(), std::env::temp_dir());
     let tool = ToolKey::native("batch");
     assert_eq!(mgr.check(&tool, &scopes), PermissionCheck::Allowed);
-    // A recorded deny (user rule or a reviewed prompt under a Prompt
-    // default) still outranks the builtin allow.
-    mgr.apply_auto_review(&tool, &["*".to_string()], false);
+    // An explicit session deny still outranks the builtin allow.
+    mgr.add_session_rule(deny_rule("batch", Some("*")));
     assert_eq!(
         mgr.check(&tool, &["*".to_string()]),
         PermissionCheck::Denied
