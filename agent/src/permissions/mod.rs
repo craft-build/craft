@@ -829,6 +829,37 @@ impl PermissionManager {
     }
 }
 
+/// Decode scope-bearing native arguments before asking for approval.
+/// Use the executor's argument type so missing fields can't look like `*`.
+pub(crate) fn validate_scoped_input(
+    name: &str,
+    args: &serde_json::Value,
+) -> Result<(), serde_json::Error> {
+    use crate::tools::{
+        ApplyPatchArgs, BashArgs, DeleteArgs, EditArgs, EditLinesArgs, InsertLinesArgs,
+        MoveFileArgs, MultiEditArgs, ReadArgs, TaskArgs, WriteArgs,
+    };
+    fn decode<T: serde::de::DeserializeOwned>(
+        args: &serde_json::Value,
+    ) -> Result<(), serde_json::Error> {
+        T::deserialize(args).map(drop)
+    }
+    match name {
+        "apply_patch" => decode::<ApplyPatchArgs>(args),
+        "bash" => decode::<BashArgs>(args),
+        "delete" => decode::<DeleteArgs>(args),
+        "edit" => decode::<EditArgs>(args),
+        "edit_lines" => decode::<EditLinesArgs>(args),
+        "insert_lines" => decode::<InsertLinesArgs>(args),
+        "move" => decode::<MoveFileArgs>(args),
+        "multiedit" => decode::<MultiEditArgs>(args),
+        "read" => decode::<ReadArgs>(args),
+        "task" => decode::<TaskArgs>(args),
+        "write" => decode::<WriteArgs>(args),
+        _ => Ok(()),
+    }
+}
+
 /// The scope a tool call is about: the touched path for file tools,
 /// per-command scopes for bash, `*` otherwise (scope-less rules
 /// still match it; everything else falls to the default). Shared by the

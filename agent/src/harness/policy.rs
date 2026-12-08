@@ -24,7 +24,7 @@ use crate::harness::approval::{Approval, ApprovalAsk, ApprovalResponder};
 use crate::harness::guardrails::GuardrailState;
 use crate::permissions::{
     PermissionAnswer, PermissionCheck, PermissionError, PermissionManager, ToolKey,
-    append_permission_rule, scope_for_call,
+    append_permission_rule, scope_for_call, validate_scoped_input,
 };
 
 use super::conversation::TurnSettings;
@@ -203,6 +203,12 @@ impl PolicyLayer {
                 )))
             }
             PermissionCheck::NeedsPrompt { low_risk, .. } => {
+                if let Err(error) = validate_scoped_input(name, &call.input) {
+                    self.guardrails.mark_answered(&call.id);
+                    return Ok(Some(ToolDecision::Deny {
+                        reason: format!("Invalid arguments for `{name}`: {error}"),
+                    }));
+                }
                 let decision = if inputs.permissions.is_auto_review()
                     && let Some(reviewer) = &inputs.reviewer
                 {
@@ -895,6 +901,47 @@ mod tests {
                     && rule.effect == crate::permissions::Effect::Allow),
             "the session grant is keyed as an MCP tool"
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_edit_gets_argument_feedback_before_auto_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "before\n").unwrap();
+        let permissions = manager(dir.path());
+        permissions.set_auto_review(true);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let turns = vec![
+            crate::testing::tool_turn(vec![(
+                "invalid".into(),
+                "edit".into(),
+                serde_json::json!({"new_string": "after"}),
+            )]),
+            crate::testing::tool_turn(vec![(
+                "corrected".into(),
+                "edit".into(),
+                serde_json::json!({"path": "note.txt", "old_string": "before", "new_string": "after"}),
+            )]),
+            crate::testing::text_turn("done"),
+        ];
+        let (conversation, _stream) = conversation_over(
+            &dir,
+            Arc::clone(&permissions),
+            Arc::new(crate::headless::HeadlessGate),
+            Some(scripted_reviewer(Verdict::Deny, Arc::clone(&calls))),
+            turns,
+        )
+        .await;
+        let outcome = run_one_turn(&conversation).await;
+        assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
+        let results = result_texts(&conversation).await;
+        assert!(
+            results[0].0 && results[0].1.contains("missing field `path`"),
+            "{results:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(permissions.session_rules_snapshot().is_empty());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "after\n");
     }
 
     #[tokio::test]
