@@ -20,6 +20,7 @@ use tokio::time::timeout;
 use crate::history::ext;
 
 const REVIEWER_DEADLINE: Duration = Duration::from_secs(30);
+const MAX_REVIEW_ARGUMENT_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -100,6 +101,8 @@ pub enum ReviewError {
     Empty,
     #[snafu(display("auto-review could not parse a decision: {message}"))]
     Parse { message: String },
+    #[snafu(display("tool arguments and scopes exceed the {limit}-byte automatic review limit"))]
+    ArgumentsTooLarge { limit: usize },
     #[snafu(display("fallback review failed ({note})"))]
     Fallback {
         note: String,
@@ -346,12 +349,44 @@ pub async fn decide_with_provider(
 // question the same way; tests inject scripted verdicts instead of a live
 // provider.
 
-/// Review a call's scopes, or the original shell text if it needs whole-script review.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ReviewInput {
+    Scopes,
+    Shell(String),
+    Arguments(String),
+}
+
+impl ReviewInput {
+    pub(crate) fn for_call(
+        tool: &str,
+        scopes: &[String],
+        force_prompt: bool,
+        args: &serde_json::Value,
+    ) -> Self {
+        if tool == "bash"
+            && let Some(command) = args.get("command").and_then(serde_json::Value::as_str)
+            && (force_prompt
+                || command.trim().contains('\n')
+                || !matches!(scopes, [scope] if scope == command.trim()))
+        {
+            return Self::Shell(command.to_owned());
+        }
+        if crate::permissions::FILE_WRITE_TOOLS.contains(&tool)
+            || scopes.is_empty()
+            || scopes.iter().any(|scope| scope == "*")
+        {
+            return Self::Arguments(args.to_string());
+        }
+        Self::Scopes
+    }
+}
+
+/// Review a call's scopes, with the original operation when scopes alone aren't enough.
 pub(crate) type Reviewer = Arc<
     dyn Fn(
             String,
             Vec<String>,
-            Option<String>,
+            ReviewInput,
         ) -> crate::harness::BoxFuture<Result<Decision, ReviewError>>
         + Send
         + Sync,
@@ -362,10 +397,10 @@ fn model_reviewer(
     model: crate::provider::ModelHandle,
     prompt_format: crate::prompt::PromptFormat,
 ) -> Reviewer {
-    Arc::new(move |tool, scopes, script| {
+    Arc::new(move |tool, scopes, input| {
         let model = model.clone();
         Box::pin(async move {
-            let message = review_message(&tool, &scopes, script.as_deref(), None);
+            let message = review_message(&tool, &scopes, &input, None)?;
             review_with_deadline(&model, message, prompt_format, REVIEWER_DEADLINE).await
         })
     })
@@ -377,12 +412,12 @@ fn decision_reviewer(
     model: crate::provider::ModelHandle,
     prompt_format: crate::prompt::PromptFormat,
 ) -> Reviewer {
-    Arc::new(move |tool, scopes, script| {
+    Arc::new(move |tool, scopes, input| {
         let provider = Arc::clone(&provider);
         let model = model.clone();
         Box::pin(async move {
-            if let Some(script) = &script {
-                let message = review_message(&tool, &scopes, Some(script), None);
+            if input != ReviewInput::Scopes {
+                let message = review_message(&tool, &scopes, &input, None)?;
                 return review_with_deadline(&model, message, prompt_format, REVIEWER_DEADLINE)
                     .await;
             }
@@ -397,7 +432,7 @@ fn decision_reviewer(
                     format!("decider unavailable: {}", err.guidance())
                 }
             };
-            let message = review_message(&tool, &scopes, None, Some(&note));
+            let message = review_message(&tool, &scopes, &input, Some(&note))?;
             let mut decision =
                 review_with_deadline(&model, message, prompt_format, REVIEWER_DEADLINE)
                     .await
@@ -434,22 +469,36 @@ pub(crate) fn fallback_note() -> Option<String> {
 fn review_message(
     tool: &str,
     scopes: &[String],
-    script: Option<&str>,
+    input: &ReviewInput,
     note: Option<&str>,
-) -> crate::history::Message {
+) -> Result<crate::history::Message, ReviewError> {
     let diagnostics = note
         .map(|note| format!("\nAdvisory triage (not a verdict): {note}\n"))
         .unwrap_or_default();
-    let action = if let Some(script) = script {
-        format!("Original shell command:\n{script}")
-    } else if scopes.is_empty() {
-        "Requested scopes: (none)".to_string()
-    } else {
-        format!("Requested scopes: {}", scopes.join("; "))
+    let action = match input {
+        ReviewInput::Shell(script) => format!("Original shell command:\n{script}"),
+        ReviewInput::Scopes | ReviewInput::Arguments(_) => {
+            let scope_list = if scopes.is_empty() {
+                "(none)".to_string()
+            } else {
+                scopes.join("; ")
+            };
+            if let ReviewInput::Arguments(args) = input {
+                snafu::ensure!(
+                    args.len().saturating_add(scope_list.len()) <= MAX_REVIEW_ARGUMENT_BYTES,
+                    ArgumentsTooLargeSnafu {
+                        limit: MAX_REVIEW_ARGUMENT_BYTES,
+                    }
+                );
+                format!("Requested scopes: {scope_list}\nTool arguments (JSON):\n{args}")
+            } else {
+                format!("Requested scopes: {scope_list}")
+            }
+        }
     };
-    ext::user_text(format!(
+    Ok(ext::user_text(format!(
         "Decide whether to allow this tool call without asking the user.\n\nTool: {tool}\n{diagnostics}{action}\n\nReply with only the JSON object."
-    ))
+    )))
 }
 
 /// Run a single locked-down model call to review a proposed tool action.
@@ -464,7 +513,7 @@ pub async fn review(
     scopes: &[String],
     prompt_format: crate::prompt::PromptFormat,
 ) -> Result<Decision, ReviewError> {
-    let message = review_message(tool, scopes, None, None);
+    let message = review_message(tool, scopes, &ReviewInput::Scopes, None)?;
     review_with_deadline(model, message, prompt_format, REVIEWER_DEADLINE).await
 }
 
@@ -818,7 +867,7 @@ mod tests {
             "deny", "high", "rm -rf",
         )));
         let reviewer = decision_reviewer(flagged, model, crate::prompt::PromptFormat::Markdown);
-        let decision = reviewer("bash".into(), vec!["rm -rf /".into()], None)
+        let decision = reviewer("bash".into(), vec!["rm -rf /".into()], ReviewInput::Scopes)
             .await
             .unwrap();
         assert_eq!(decision.verdict, Verdict::Deny);
@@ -845,7 +894,7 @@ mod tests {
             "never asked",
         )));
         let reviewer = decision_reviewer(clean, model, crate::prompt::PromptFormat::Markdown);
-        let decision = reviewer("bash".into(), vec!["ls -la".into()], None)
+        let decision = reviewer("bash".into(), vec!["ls -la".into()], ReviewInput::Scopes)
             .await
             .unwrap();
         assert_eq!(decision.verdict, Verdict::Allow);
@@ -866,7 +915,7 @@ mod tests {
             model,
             crate::prompt::PromptFormat::Markdown,
         );
-        let decision = reviewer("bash".into(), vec!["ls".into()], None)
+        let decision = reviewer("bash".into(), vec!["ls".into()], ReviewInput::Scopes)
             .await
             .unwrap();
         assert_eq!(decision.verdict, Verdict::Allow);
@@ -891,7 +940,7 @@ mod tests {
         })));
         let (model, _) = reviewer_model(crate::testing::text_turn("not a verdict"));
         let reviewer = decision_reviewer(flagged, model, crate::prompt::PromptFormat::Markdown);
-        let error = reviewer("bash".into(), vec!["rm -rf /".into()], None)
+        let error = reviewer("bash".into(), vec!["rm -rf /".into()], ReviewInput::Scopes)
             .await
             .unwrap_err();
         let guidance = error.guidance();
@@ -921,7 +970,7 @@ mod tests {
                 model_reviewer(model, format)
             };
             let scopes = vec!["git add -- agent/src/auto_review.rs".into()];
-            let decision = reviewer("bash".into(), scopes, Some(script.into()))
+            let decision = reviewer("bash".into(), scopes, ReviewInput::Shell(script.into()))
                 .await
                 .unwrap();
             assert_eq!(decision.verdict, Verdict::Allow);
@@ -932,6 +981,64 @@ mod tests {
             );
             assert!(!prompt.contains("Advisory triage"), "{prompt}");
         }
+        assert!(provider.request.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn write_and_opaque_calls_send_arguments_to_the_reviewer_not_the_decider() {
+        for (tool, scopes, args) in [
+            (
+                "edit",
+                vec!["/project/a.rs".into()],
+                serde_json::json!({"path": "a.rs", "old_string": "old", "new_string": "replacement", "replace_all": true}),
+            ),
+            (
+                "files__update",
+                vec!["*".into()],
+                serde_json::json!({"target": "a.rs", "overwrite": true}),
+            ),
+        ] {
+            let (model, requests) = reviewer_model(crate::testing::text_turn(&decision_json(
+                "allow", "low", "fine",
+            )));
+            let provider = Arc::new(CapturingDecision::default());
+            let reviewer = decision_reviewer(
+                provider.clone(),
+                model,
+                crate::prompt::PromptFormat::Markdown,
+            );
+            let input = ReviewInput::for_call(tool, &scopes, false, &args);
+            assert_eq!(
+                reviewer(tool.into(), scopes, input).await.unwrap().verdict,
+                Verdict::Allow
+            );
+            let prompt = ext::text(&requests.requests()[0].messages[0]);
+            assert!(
+                prompt.contains(&format!("Tool arguments (JSON):\n{args}")),
+                "{prompt}"
+            );
+            assert!(provider.request.lock().unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_arguments_cannot_be_approved_from_a_truncated_preview() {
+        let args =
+            serde_json::json!({"path": "a.rs", "content": "x".repeat(MAX_REVIEW_ARGUMENT_BYTES)});
+        let scopes = vec!["/project/a.rs".into()];
+        let input = ReviewInput::for_call("write", &scopes, false, &args);
+        let (model, requests) = reviewer_model(crate::testing::text_turn(&decision_json(
+            "allow", "low", "fine",
+        )));
+        let provider = Arc::new(CapturingDecision::default());
+        let reviewer = decision_reviewer(
+            provider.clone(),
+            model,
+            crate::prompt::PromptFormat::Markdown,
+        );
+        let error = reviewer("write".into(), scopes, input).await.unwrap_err();
+        assert!(matches!(error, ReviewError::ArgumentsTooLarge { .. }));
+        assert!(requests.requests().is_empty());
         assert!(provider.request.lock().unwrap().is_none());
     }
 
@@ -1046,7 +1153,7 @@ mod tests {
         let (model, _provider) = reviewer_model(crate::testing::text_turn("never").blocked());
         let err = review_with_deadline(
             &model,
-            review_message("bash", &[], None, None),
+            review_message("bash", &[], &ReviewInput::Scopes, None).unwrap(),
             crate::prompt::PromptFormat::Markdown,
             Duration::from_millis(10),
         )

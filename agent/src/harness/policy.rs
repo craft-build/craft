@@ -19,7 +19,7 @@ use animist::agent::tool::{ToolContext, ToolOutput};
 use animist::agent::{Agent, LayerImpl, Result, RunContext, ToolDecision};
 use animist::history::StoredMessage;
 
-use crate::auto_review::{Reviewer, Verdict};
+use crate::auto_review::{ReviewInput, Reviewer, Verdict};
 use crate::harness::approval::{Approval, ApprovalAsk, ApprovalResponder};
 use crate::harness::guardrails::GuardrailState;
 use crate::permissions::{
@@ -125,14 +125,14 @@ impl PolicyLayer {
         tool: &ToolKey,
         id: &str,
         scopes: &[String],
-        script: Option<&str>,
+        input: ReviewInput,
     ) -> Option<String> {
         self.sink.craft(CraftEvent::AutoReviewStart {
             id: id.to_owned(),
             tool: tool.to_string(),
             scopes: scopes.to_vec(),
         });
-        let reviewed = reviewer(tool.to_string(), scopes.to_vec(), script.map(str::to_owned)).await;
+        let reviewed = reviewer(tool.to_string(), scopes.to_vec(), input).await;
         let (verdict, risk, rationale) = match &reviewed {
             Ok(decision) => (
                 decision.verdict.as_str().to_owned(),
@@ -204,19 +204,9 @@ impl PolicyLayer {
                 let review = if inputs.permissions.is_auto_review()
                     && let Some(reviewer) = &inputs.reviewer
                 {
-                    // Review the original shell syntax when a scope would lose context.
-                    let script = call
-                        .input
-                        .get("command")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|command| {
-                            name == "bash"
-                                && (force_prompt
-                                    || command.trim().contains('\n')
-                                    || !matches!(scopes.as_slice(), [scope] if scope == command.trim()))
-                        });
+                    let input = ReviewInput::for_call(name, &scopes, force_prompt, &call.input);
                     let reason = self
-                        .auto_review(reviewer, &tool, &display_id, &scopes, script)
+                        .auto_review(reviewer, &tool, &display_id, &scopes, input)
                         .await;
                     if reason.is_none() {
                         return Ok(None);
@@ -986,6 +976,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_review_checks_each_mutation_even_on_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_root = dir.path().join("parent-policy-root");
+        std::fs::create_dir(&policy_root).unwrap();
+        let permissions = manager(&policy_root);
+        permissions.set_auto_review(true);
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "first\n").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reviewer: Reviewer = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move |tool, _scopes, input| {
+                assert_eq!(tool, "edit");
+                let ReviewInput::Arguments(args) = input else {
+                    panic!("a gated edit needs argument-aware review");
+                };
+                let args: serde_json::Value = serde_json::from_str(&args).unwrap();
+                let verdict = match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        assert_eq!(args["new_string"], "second");
+                        Verdict::Allow
+                    }
+                    1 => {
+                        assert_eq!(args["new_string"], "third");
+                        Verdict::Deny
+                    }
+                    _ => panic!("expected exactly two edits"),
+                };
+                Box::pin(async move {
+                    Ok(crate::auto_review::Decision {
+                        verdict,
+                        risk: crate::auto_review::Risk::Low,
+                        rationale: "scripted edit review".into(),
+                    })
+                })
+            })
+        };
+        let turns = vec![
+            crate::testing::tool_turn(vec![(
+                "edit-1".into(),
+                "edit".into(),
+                serde_json::json!({"path": "note.txt", "old_string": "first", "new_string": "second"}),
+            )]),
+            crate::testing::tool_turn(vec![(
+                "edit-2".into(),
+                "edit".into(),
+                serde_json::json!({"path": "note.txt", "old_string": "second", "new_string": "third"}),
+            )]),
+            crate::testing::text_turn("done"),
+        ];
+        let (conversation, _stream) = conversation_over(
+            &dir,
+            Arc::clone(&permissions),
+            Arc::new(crate::headless::HeadlessGate),
+            Some(reviewer),
+            turns,
+        )
+        .await;
+        let outcome = run_one_turn(&conversation).await;
+        assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "second\n");
+        assert!(permissions.session_rules_snapshot().is_empty());
+    }
+
+    #[tokio::test]
     async fn auto_review_checks_multiline_shell_as_a_whole_without_remembering_its_parts() {
         let command = "printf '%s\\n' 'first\nsecond' &&\ntouch review-marker";
         for verdict in [Verdict::Allow, Verdict::Deny] {
@@ -994,13 +1050,13 @@ mod tests {
             permissions.set_auto_review(true);
             let calls = Arc::new(AtomicUsize::new(0));
             let scripted = scripted_reviewer(verdict, Arc::clone(&calls));
-            let reviewer: Reviewer = Arc::new(move |tool, scopes, script| {
-                assert_eq!(script.as_deref(), Some(command));
+            let reviewer: Reviewer = Arc::new(move |tool, scopes, input| {
+                assert_eq!(input, ReviewInput::Shell(command.into()));
                 assert_eq!(
                     scopes,
                     ["printf '%s\\n' 'first\nsecond'", "touch review-marker"]
                 );
-                scripted(tool, scopes, script)
+                scripted(tool, scopes, input)
             });
             let (conversation, _stream) = conversation_over(
                 &dir,
