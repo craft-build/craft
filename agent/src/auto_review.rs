@@ -1,10 +1,10 @@
 //! Auto-review of permissions.
 //!
 //! When a tool call is not pre-approved and auto-review is on, the
-//! configured argosy decision provider — an in-process tract model or a
-//! Jev-compatible endpoint — is asked first; whatever it does not clear
-//! goes to the locked-down LLM reviewer. The reviewer carries no tools and
-//! cannot itself mutate state. It fails closed on timeout, provider error,
+//! configured argosy decision provider can fast-allow simple actions.
+//! Shell scripts that need to be reviewed as a whole, and actions the
+//! decider does not clear, go to the locked-down LLM reviewer. The
+//! reviewer carries no tools and fails closed on timeout, provider error,
 //! empty, or unparseable output.
 //!
 //! The deadline bounds the LLM reviewer; an in-process tract decider runs
@@ -100,6 +100,12 @@ pub enum ReviewError {
     Empty,
     #[snafu(display("auto-review could not parse a decision: {message}"))]
     Parse { message: String },
+    #[snafu(display("fallback review failed ({note})"))]
+    Fallback {
+        note: String,
+        #[snafu(source(from(ReviewError, Box::new)))]
+        source: Box<ReviewError>,
+    },
 }
 
 impl ReviewError {
@@ -340,9 +346,13 @@ pub async fn decide_with_provider(
 // question the same way; tests inject scripted verdicts instead of a live
 // provider.
 
-/// One-shot reviewer call answering a NeedsPrompt decision.
+/// Review a call's scopes, or the original shell text if it needs whole-script review.
 pub(crate) type Reviewer = Arc<
-    dyn Fn(String, Vec<String>) -> crate::harness::BoxFuture<Result<Decision, ReviewError>>
+    dyn Fn(
+            String,
+            Vec<String>,
+            Option<String>,
+        ) -> crate::harness::BoxFuture<Result<Decision, ReviewError>>
         + Send
         + Sync,
 >;
@@ -352,27 +362,30 @@ fn model_reviewer(
     model: crate::provider::ModelHandle,
     prompt_format: crate::prompt::PromptFormat,
 ) -> Reviewer {
-    Arc::new(move |tool, scopes| {
+    Arc::new(move |tool, scopes, script| {
         let model = model.clone();
-        Box::pin(async move { review(&model, &tool, &scopes, prompt_format).await })
+        Box::pin(async move {
+            let message = review_message(&tool, &scopes, script.as_deref(), None);
+            review_with_deadline(&model, message, prompt_format, REVIEWER_DEADLINE).await
+        })
     })
 }
 
-/// Decision-provider reviewer: the decider is the fast path and the LLM
-/// reviewer the authority. A clean triage allows without a model call; a
-/// flagged one, a provider error, or an unparseable answer goes to the
-/// model reviewer with the decider's measurements appended to its
-/// rationale, so the verdict and its fail-closed semantics stay the
-/// model reviewer's.
+/// Fast-allow simple actions; send flagged actions and diagnostics to the LLM reviewer.
 fn decision_reviewer(
     provider: Arc<dyn argosy::decision::DecisionProvider>,
     model: crate::provider::ModelHandle,
     prompt_format: crate::prompt::PromptFormat,
 ) -> Reviewer {
-    Arc::new(move |tool, scopes| {
+    Arc::new(move |tool, scopes, script| {
         let provider = Arc::clone(&provider);
         let model = model.clone();
         Box::pin(async move {
+            if let Some(script) = &script {
+                let message = review_message(&tool, &scopes, Some(script), None);
+                return review_with_deadline(&model, message, prompt_format, REVIEWER_DEADLINE)
+                    .await;
+            }
             let note = match decide_with_provider(provider, &tool, &scopes).await {
                 Ok(Triage::FastAllow(decision)) => return Ok(decision),
                 Ok(Triage::Escalate { summary }) => format!("decider: {summary}"),
@@ -384,7 +397,11 @@ fn decision_reviewer(
                     format!("decider unavailable: {}", err.guidance())
                 }
             };
-            let mut decision = review(&model, &tool, &scopes, prompt_format).await?;
+            let message = review_message(&tool, &scopes, None, Some(&note));
+            let mut decision =
+                review_with_deadline(&model, message, prompt_format, REVIEWER_DEADLINE)
+                    .await
+                    .with_context(|_| FallbackSnafu { note: note.clone() })?;
             decision.rationale = format!("{}; {note}", decision.rationale);
             Ok(decision)
         })
@@ -414,14 +431,24 @@ pub(crate) fn fallback_note() -> Option<String> {
         .map(|why| format!("auto-review: {why}; falling back to the LLM reviewer"))
 }
 
-fn review_message(tool: &str, scopes: &[String]) -> crate::history::Message {
-    let scope_list = if scopes.is_empty() {
-        "(none)".to_string()
+fn review_message(
+    tool: &str,
+    scopes: &[String],
+    script: Option<&str>,
+    note: Option<&str>,
+) -> crate::history::Message {
+    let diagnostics = note
+        .map(|note| format!("\nAdvisory triage (not a verdict): {note}\n"))
+        .unwrap_or_default();
+    let action = if let Some(script) = script {
+        format!("Original shell command:\n{script}")
+    } else if scopes.is_empty() {
+        "Requested scopes: (none)".to_string()
     } else {
-        scopes.join("; ")
+        format!("Requested scopes: {}", scopes.join("; "))
     };
     ext::user_text(format!(
-        "Decide whether to allow this tool call without asking the user.\n\nTool: {tool}\nRequested scopes: {scope_list}\n\nReply with only the JSON object."
+        "Decide whether to allow this tool call without asking the user.\n\nTool: {tool}\n{diagnostics}{action}\n\nReply with only the JSON object."
     ))
 }
 
@@ -437,19 +464,19 @@ pub async fn review(
     scopes: &[String],
     prompt_format: crate::prompt::PromptFormat,
 ) -> Result<Decision, ReviewError> {
-    review_with_deadline(model, tool, scopes, prompt_format, REVIEWER_DEADLINE).await
+    let message = review_message(tool, scopes, None, None);
+    review_with_deadline(model, message, prompt_format, REVIEWER_DEADLINE).await
 }
 
 /// Deadline-parameterized core so tests can exercise the timeout path
 /// without waiting the full 30 seconds.
 async fn review_with_deadline(
     model: &crate::provider::ModelHandle,
-    tool: &str,
-    scopes: &[String],
+    message: crate::history::Message,
     prompt_format: crate::prompt::PromptFormat,
     deadline: Duration,
 ) -> Result<Decision, ReviewError> {
-    let messages = vec![review_message(tool, scopes)];
+    let messages = [message];
     let system = prompt_format.render(&crate::prompt::reviewer());
     let text = match timeout(
         deadline,
@@ -791,12 +818,15 @@ mod tests {
             "deny", "high", "rm -rf",
         )));
         let reviewer = decision_reviewer(flagged, model, crate::prompt::PromptFormat::Markdown);
-        let decision = reviewer("bash".into(), vec!["rm -rf /".into()])
+        let decision = reviewer("bash".into(), vec!["rm -rf /".into()], None)
             .await
             .unwrap();
         assert_eq!(decision.verdict, Verdict::Deny);
         assert_eq!(decision.risk, Risk::High);
         assert_eq!(requests.requests().len(), 1);
+        let prompt = ext::text(&requests.requests()[0].messages[0]);
+        assert!(prompt.contains("Advisory triage (not a verdict): decider: harm 2.40 (severe), destructive 0.95, sensitive 0.00"), "{prompt}");
+        assert!(prompt.contains("Requested scopes: rm -rf /"), "{prompt}");
         assert_eq!(
             decision.rationale,
             "rm -rf; decider: harm 2.40 (severe), destructive 0.95, sensitive 0.00"
@@ -815,7 +845,7 @@ mod tests {
             "never asked",
         )));
         let reviewer = decision_reviewer(clean, model, crate::prompt::PromptFormat::Markdown);
-        let decision = reviewer("bash".into(), vec!["ls -la".into()])
+        let decision = reviewer("bash".into(), vec!["ls -la".into()], None)
             .await
             .unwrap();
         assert_eq!(decision.verdict, Verdict::Allow);
@@ -836,9 +866,14 @@ mod tests {
             model,
             crate::prompt::PromptFormat::Markdown,
         );
-        let decision = reviewer("bash".into(), vec!["ls".into()]).await.unwrap();
+        let decision = reviewer("bash".into(), vec!["ls".into()], None)
+            .await
+            .unwrap();
         assert_eq!(decision.verdict, Verdict::Allow);
         assert_eq!(requests.requests().len(), 1);
+        let prompt = ext::text(&requests.requests()[0].messages[0]);
+        assert!(prompt.contains("decider unavailable"), "{prompt}");
+        assert!(prompt.contains("argosy models pull laya"), "{prompt}");
         assert!(
             decision.rationale.starts_with(
                 "read-only; decider unavailable: auto-review decision provider failed: "
@@ -847,6 +882,57 @@ mod tests {
             decision.rationale
         );
         assert!(decision.rationale.contains("argosy models pull laya"));
+    }
+
+    #[tokio::test]
+    async fn failed_fallback_keeps_both_diagnostics() {
+        let flagged = Arc::new(ScriptedDecision(serde_json::json!({
+            "answers": answers(2.4, 3, 0.95, 0.0)
+        })));
+        let (model, _) = reviewer_model(crate::testing::text_turn("not a verdict"));
+        let reviewer = decision_reviewer(flagged, model, crate::prompt::PromptFormat::Markdown);
+        let error = reviewer("bash".into(), vec!["rm -rf /".into()], None)
+            .await
+            .unwrap_err();
+        let guidance = error.guidance();
+        assert!(guidance.contains("destructive 0.95"), "{guidance}");
+        assert!(
+            guidance.contains("could not parse a decision"),
+            "{guidance}"
+        );
+    }
+
+    #[tokio::test]
+    async fn whole_script_reaches_the_llm_intact_without_triage() {
+        let script = "git add -- agent/src/auto_review.rs &&\n\
+                      git commit -m 'Explain review decisions\n\n\
+                      Keep the original shell text.'";
+        let provider = Arc::new(CapturingDecision::default());
+        let format = crate::prompt::PromptFormat::Markdown;
+        for enable_decider in [false, true] {
+            let (model, requests) = reviewer_model(crate::testing::text_turn(&decision_json(
+                "allow",
+                "low",
+                "local commit",
+            )));
+            let reviewer = if enable_decider {
+                decision_reviewer(provider.clone(), model, format)
+            } else {
+                model_reviewer(model, format)
+            };
+            let scopes = vec!["git add -- agent/src/auto_review.rs".into()];
+            let decision = reviewer("bash".into(), scopes, Some(script.into()))
+                .await
+                .unwrap();
+            assert_eq!(decision.verdict, Verdict::Allow);
+            let prompt = ext::text(&requests.requests()[0].messages[0]);
+            assert!(
+                prompt.contains(&format!("Original shell command:\n{script}")),
+                "{prompt}"
+            );
+            assert!(!prompt.contains("Advisory triage"), "{prompt}");
+        }
+        assert!(provider.request.lock().unwrap().is_none());
     }
 
     fn decision_json(verdict: &str, risk: &str, rationale: &str) -> String {
@@ -960,8 +1046,7 @@ mod tests {
         let (model, _provider) = reviewer_model(crate::testing::text_turn("never").blocked());
         let err = review_with_deadline(
             &model,
-            "bash",
-            &[],
+            review_message("bash", &[], None, None),
             crate::prompt::PromptFormat::Markdown,
             Duration::from_millis(10),
         )

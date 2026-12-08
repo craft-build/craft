@@ -119,12 +119,9 @@ impl PolicyLayer {
     }
 
     /// Auto-review path for a `NeedsPrompt` decision: one locked-down
-    /// reviewer call answers the prompt, its verdict is recorded as session
-    /// rules, and the outcome reports back to the model. Reviewer failures
-    /// (timeout, provider error, unparseable output) deny without recording
-    /// a rule — the reviewer never actually decided. Progress and verdict
-    /// ride the conversation event sink so every surface renders the same
-    /// review.
+    /// review answers the prompt and reports back to the model. Only scope
+    /// verdicts can be recorded as session rules. Progress and verdict ride
+    /// the conversation event sink.
     async fn auto_review(
         &self,
         reviewer: &Reviewer,
@@ -132,13 +129,14 @@ impl PolicyLayer {
         tool: &ToolKey,
         id: &str,
         scopes: &[String],
+        script: Option<&str>,
     ) -> ToolDecision {
         self.sink.craft(CraftEvent::AutoReviewStart {
             id: id.to_owned(),
             tool: tool.to_string(),
             scopes: scopes.to_vec(),
         });
-        let reviewed = reviewer(tool.to_string(), scopes.to_vec()).await;
+        let reviewed = reviewer(tool.to_string(), scopes.to_vec(), script.map(str::to_owned)).await;
         let (allow, verdict, risk, rationale) = match &reviewed {
             Ok(decision) => (
                 decision.verdict == Verdict::Allow,
@@ -151,7 +149,8 @@ impl PolicyLayer {
             // failure line instead of a verdict.
             Err(err) => (false, "failed".to_owned(), String::new(), err.guidance()),
         };
-        if reviewed.is_ok() {
+        // A verdict on an entire script does not authorize or deny its pieces.
+        if script.is_none() && reviewed.is_ok() {
             permissions.apply_auto_review(tool, scopes, allow);
         }
         self.sink.craft(CraftEvent::AutoReviewDecision {
@@ -165,13 +164,12 @@ impl PolicyLayer {
         if allow {
             return ToolDecision::Run;
         }
-        let guidance = match reviewed {
+        let explanation = match reviewed {
             Ok(_) => format!("auto-review: {rationale}"),
-            Err(_) => format!("auto-review denied this action: {rationale}"),
+            Err(_) => format!("auto-review failed without reaching a verdict: {rationale}"),
         };
-        Self::respond(
-            PermissionError::with_guidance(&tool.to_string(), scopes, guidance).to_string(),
-        )
+        let denial = PermissionError::new(&tool.to_string(), scopes);
+        Self::respond(format!("{denial}\nThe tool did not run. {explanation}"))
     }
 
     /// The rules → auto-review/responder pass. Returns the decision to map
@@ -214,8 +212,26 @@ impl PolicyLayer {
                 let decision = if inputs.permissions.is_auto_review()
                     && let Some(reviewer) = &inputs.reviewer
                 {
-                    self.auto_review(reviewer, &inputs.permissions, &tool, &display_id, &scopes)
-                        .await
+                    // Review the original shell syntax when a scope would lose context.
+                    let script = call
+                        .input
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|command| {
+                            name == "bash"
+                                && (force_prompt
+                                    || command.trim().contains('\n')
+                                    || !matches!(scopes.as_slice(), [scope] if scope == command.trim()))
+                        });
+                    self.auto_review(
+                        reviewer,
+                        &inputs.permissions,
+                        &tool,
+                        &display_id,
+                        &scopes,
+                        script,
+                    )
+                    .await
                 } else {
                     let ask = ApprovalAsk {
                         id: &display_id,
@@ -328,7 +344,7 @@ mod tests {
 
     /// A scripted reviewer returning one verdict, counting its calls.
     fn scripted_reviewer(verdict: Verdict, calls: Arc<AtomicUsize>) -> Reviewer {
-        Arc::new(move |_tool, _scopes| {
+        Arc::new(move |_tool, _scopes, _script| {
             calls.fetch_add(1, Ordering::SeqCst);
             let decision = crate::auto_review::Decision {
                 verdict,
@@ -374,6 +390,16 @@ mod tests {
         for turn in turns {
             scripted.push(turn);
         }
+        conversation_with_provider(dir, permissions, responder, reviewer, &scripted)
+    }
+
+    fn conversation_with_provider(
+        dir: &tempfile::TempDir,
+        permissions: Arc<PermissionManager>,
+        responder: Arc<dyn ApprovalResponder>,
+        reviewer: Option<Reviewer>,
+        scripted: &crate::testing::ScriptedProvider,
+    ) -> (Conversation, EventStream) {
         let workspace = Workspace::new(dir.path()).expect("workspace");
         let (sink, stream) = EventSink::new();
         let mut policy = PolicyLayerInputs::new(permissions, responder);
@@ -384,7 +410,7 @@ mod tests {
             &crate::config::Config::parse("").unwrap(),
             &dir.path().display().to_string(),
             "",
-            model(&scripted),
+            model(scripted),
             workspace
                 .registry(&animist::history::History::new())
                 .unwrap(),
@@ -921,6 +947,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_review_checks_multiline_shell_as_a_whole_without_remembering_its_parts() {
+        let command = "printf '%s\\n' 'first\nsecond' &&\ntouch review-marker";
+        for verdict in [Verdict::Allow, Verdict::Deny] {
+            let dir = tempfile::tempdir().unwrap();
+            let permissions = manager(dir.path());
+            permissions.set_auto_review(true);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let scripted = scripted_reviewer(verdict, Arc::clone(&calls));
+            let reviewer: Reviewer = Arc::new(move |tool, scopes, script| {
+                assert_eq!(script.as_deref(), Some(command));
+                assert_eq!(
+                    scopes,
+                    ["printf '%s\\n' 'first\nsecond'", "touch review-marker"]
+                );
+                scripted(tool, scopes, script)
+            });
+            let (conversation, _stream) = conversation_over(
+                &dir,
+                Arc::clone(&permissions),
+                Arc::new(crate::headless::HeadlessGate),
+                Some(reviewer),
+                call_then_done("bash", serde_json::json!({"command": command})),
+            )
+            .await;
+            let outcome = run_one_turn(&conversation).await;
+            assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                dir.path().join("review-marker").exists(),
+                verdict == Verdict::Allow
+            );
+            assert!(permissions.session_rules_snapshot().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn auto_review_deny_reports_rationale_and_sticks() {
         let dir = tempfile::tempdir().unwrap();
         let permissions = manager(dir.path());
@@ -968,28 +1030,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let permissions = manager(dir.path());
         permissions.set_auto_review(true);
-        let reviewer: Reviewer = Arc::new(move |_tool, _scopes| {
+        let reviewer: Reviewer = Arc::new(move |_tool, _scopes, _script| {
             let error = crate::auto_review::ReviewError::Timeout {
                 deadline: std::time::Duration::from_secs(30),
             };
             Box::pin(async move { Err(error) })
         });
-        let (conversation, mut stream) = conversation_over(
+        let scripted = crate::testing::ScriptedProvider::new(Vec::new());
+        for turn in call_then_done("bash", serde_json::json!({"command": "cargo build"})) {
+            scripted.push(turn);
+        }
+        let (conversation, mut stream) = conversation_with_provider(
             &dir,
             Arc::clone(&permissions),
             Arc::new(crate::headless::HeadlessGate),
             Some(reviewer),
-            call_then_done("bash", serde_json::json!({"command": "cargo build"})),
-        )
-        .await;
+            &scripted,
+        );
         let outcome = run_one_turn(&conversation).await;
         assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
-        let results = result_texts(&conversation).await;
-        assert!(
-            results[0].1.contains("auto-review denied"),
-            "{}",
-            results[0].1
-        );
+        let requests = scripted.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].messages.iter().flat_map(|message| &message.content).any(|block| {
+            matches!(block, animist::history::ContentBlock::ToolResult { content, is_error: false, .. }
+                if crate::history::ext::tool_content_text(content).contains(
+                    "The tool did not run. auto-review failed without reaching a verdict: \
+                     auto-review timed out after 30s"
+                ))
+        }), "the next inference must receive the failure as a tool result");
         // Nothing was decided, so nothing was recorded: a retry still falls
         // through to a prompt (NeedsPrompt), not Denied.
         assert!(!matches!(
@@ -1012,7 +1080,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let permissions = manager(dir.path());
         permissions.set_auto_review(true);
-        let reviewer: Reviewer = Arc::new(move |_tool, _scopes| {
+        let reviewer: Reviewer = Arc::new(move |_tool, _scopes, _script| {
             let error = crate::auto_review::ReviewError::Decision {
                 source: Box::new(argosy::error::Error::ModelNotDownloaded {
                     model: "laya".into(),

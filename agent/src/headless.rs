@@ -237,7 +237,7 @@ mod tests {
     fn allow_reviewer() -> (crate::auto_review::Reviewer, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
-        let reviewer: crate::auto_review::Reviewer = Arc::new(move |_tool, _scopes| {
+        let reviewer: crate::auto_review::Reviewer = Arc::new(move |_tool, _scopes, _script| {
             seen.fetch_add(1, Ordering::Relaxed);
             let decision = crate::auto_review::Decision {
                 verdict: crate::auto_review::Verdict::Allow,
