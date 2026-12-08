@@ -38,7 +38,7 @@ The `argosy` crate is linked in-process (no subprocess, no MCP transport): seman
 - Doom-loop detection with grace and hard-stop thresholds.
 - Per-tool guardrails that demote or drop tools with decaying failure counters.
 - **Permissions** - bash commands are parsed with tree-sitter so `git diff && rm -rf /` requests `git *` and `rm *` approval separately. Rules (allow/deny/ask) live in the BML config. Escape hatch: `--yolo`.
-- **Auto-review mode** - the configured argosy decision provider (a Jev-compatible endpoint or an in-process tract model) answers permission prompts, with an LLM fallback and a startup note when the provider is unavailable; fail-closed on low confidence.
+- **Auto-review mode** - permission prompts go to a locked-down LLM reviewer, with the configured argosy decision provider (a Jev-compatible endpoint or an in-process tract model) as a local fast path for clearly benign calls; fail-closed on reviewer failure.
 - **Snapshots and `/undo`** - files are snapshotted before writes and edits (first-wins, ≤5 MiB, text only).
 - SSRF protection on `webfetch` (private/loopback IP and redirect checks).
 - Sandbox profiles for bash commands.

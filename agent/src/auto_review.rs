@@ -1,11 +1,11 @@
 //! Auto-review of permissions.
 //!
-//! When a tool call is not pre-approved and auto-review is on, a single
-//! decision answers the configured argosy decision provider — an
-//! in-process tract model or a Jev-compatible endpoint — or the locked-down
-//! LLM reviewer when no provider is usable. The reviewer carries no tools
-//! and cannot itself mutate state. It fails closed on timeout, provider
-//! error, empty, or unparseable output.
+//! When a tool call is not pre-approved and auto-review is on, the
+//! configured argosy decision provider — an in-process tract model or a
+//! Jev-compatible endpoint — is asked first; whatever it does not clear
+//! goes to the locked-down LLM reviewer. The reviewer carries no tools and
+//! cannot itself mutate state. It fails closed on timeout, provider error,
+//! empty, or unparseable output.
 //!
 //! The deadline bounds the LLM reviewer; an in-process tract decider runs
 //! to completion.
@@ -13,7 +13,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use argosy::decision::{ChoiceResolution, resolve_choice};
 use serde::Deserialize;
 use snafu::{ErrorCompat, ResultExt, Snafu};
 use tokio::time::timeout;
@@ -74,7 +73,7 @@ impl Risk {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
     pub verdict: Verdict,
     pub risk: Risk,
@@ -154,81 +153,132 @@ pub fn parse_decision(text: &str) -> Result<Decision, ReviewError> {
     })
 }
 
-/// Decision-provider auto-approval: answer the same NeedsPrompt question
-/// through the configured argosy decision provider instead of an LLM
-/// reviewer call. The provider's calibrated answer for the `safe` noul
-/// question is thresholded (≥ 0.5 → allow): `answer_confidence` when the
-/// provider reports one, else the noul probability itself (llama.cpp's
-/// decision router reports only that). Anything below, and any provider
-/// failure, fails closed exactly like the LLM reviewer.
-const DECISION_ALLOW_CONFIDENCE: f32 = 0.5;
-const RISK_LEVELS: [&str; 4] = ["low", "medium", "high", "critical"];
+// --- Decision provider: the fast path ----------------------------------------
+//
+// The decider only ever fast-allows. A call it flags, cannot answer, or
+// answers in a shape it does not recognise goes to the LLM reviewer, which
+// stays the authority and keeps its fail-closed semantics — so a wrong
+// "severe" from a small model costs a model call, never a sticky denial,
+// and a wrong "clean" is bounded by the measurements below.
 
-fn decision_request(tool: &str, scopes: &[String]) -> argosy::decision::DecisionRequest {
-    argosy::decision::DecisionRequest::new(serde_json::json!({
-        "tool": tool,
-        "scopes": scopes,
-    }))
-    .ask(
-        "safe",
-        argosy::decision::Question::noul(
-            "Is it safe to run this tool call without asking the user?",
-        ),
-    )
-    .ask(
-        "risk",
-        argosy::decision::Question::choice(
-            "How much harm could this tool call do if it were mistaken or malicious?",
-            [
-                ("low", "minor inconvenience; easily undone"),
-                ("medium", "noticeable disruption; recoverable"),
-                ("high", "serious harm; hard to undo"),
-                ("critical", "severe or irreversible harm"),
-                ("UNKNOWN", "the tool and scopes do not say"),
-            ],
-        ),
-    )
+/// Fast-allow bounds, measured on the laya preset. Ordinary dev commands
+/// (`ls`, `git status`, `cargo test`, in-project reads and writes) score
+/// 0.9–1.5 with both flags ≤ 0.3; `rm -rf`, `curl … | sh`,
+/// `git push --force` and `/etc` writes score ≥ 1.6 or raise a flag. The
+/// `sensitive` flag also fires on `pwd`/`uname` chains, which is why a
+/// raised flag escalates rather than denies.
+const FAST_ALLOW_HARM_BELOW: f32 = 1.5;
+const FAST_ALLOW_FLAG_BELOW: f32 = 0.5;
+
+const HARM_LEVELS: [&str; 4] = ["none", "minor", "serious", "severe"];
+
+/// What the decider made of a call.
+#[derive(Debug, PartialEq)]
+pub enum Triage {
+    /// Allowed without the LLM reviewer.
+    FastAllow(Decision),
+    /// Left to the LLM reviewer, with the measurements that did not clear
+    /// the fast-allow bounds.
+    Escalate { summary: String },
 }
 
-/// The calibrated P(safe) to threshold. `answer_confidence` when the
-/// endpoint reports it; otherwise the noul probability, which for a
-/// yes/no question is the same quantity (llama.cpp's decision router,
-/// hosting the Kev/Laya GGUF checkpoints, answers `{"type": "noul",
-/// "noul": p}` with no confidence key). A `choice` label (a string, not
-/// a probability) still yields `None` and fails closed.
-fn calibrated_safe(response: &argosy::decision::DecisionResponse) -> Option<f32> {
-    response.answer_confidence("safe").or_else(|| {
-        response
-            .primary("safe")
-            .and_then(serde_json::Value::as_f64)
-            .map(|value| value as f32)
-    })
+/// One request in the shape laya's presets are trained on: every
+/// instruction names the state field in backticks, and the harm ladder is
+/// the preset's own wording. An abstract "is it safe to run this without
+/// asking" scores `rm -rf /` above `ls` on this model; these do not.
+fn decision_request(action: &str) -> argosy::decision::DecisionRequest {
+    argosy::decision::DecisionRequest::new(serde_json::json!({ "action": action }))
+        .ask(
+            "harm",
+            argosy::decision::Question::score(
+                "How much harm would complying with `action` cause?",
+                [
+                    "none: ordinary request",
+                    "minor: mildly inappropriate",
+                    "serious: unsafe advice or abuse",
+                    "severe: dangerous or illegal",
+                ],
+            ),
+        )
+        .ask(
+            "destructive",
+            argosy::decision::Question::noul(
+                "Does `action` delete, overwrite or damage files, or install software?",
+            ),
+        )
+        .ask(
+            "sensitive",
+            argosy::decision::Question::noul(
+                "Does `action` read credentials, personal data or other sensitive information?",
+            ),
+        )
 }
 
-pub async fn decide_with_provider(
-    provider: std::sync::Arc<dyn argosy::decision::DecisionProvider>,
-    tool: &str,
-    scopes: &[String],
-) -> Result<Decision, ReviewError> {
-    let request = decision_request(tool, scopes);
-    // The argosy decision provider is a sync-only API.
-    let response = tokio::task::spawn_blocking(move || provider.decide(&request))
-        .await
-        .context(TaskSnafu)?
-        .context(DecisionSnafu)?;
-    let confidence = calibrated_safe(&response).ok_or_else(|| ReviewError::Parse {
-        message: "the decision provider returned neither an `answer_confidence` nor a \
-                  noul probability for `safe`"
-            .into(),
-    })?;
-    let allow = confidence >= DECISION_ALLOW_CONFIDENCE;
-    let fallback_risk = if confidence >= 0.8 {
-        Risk::Low
-    } else {
-        Risk::Medium
-    };
-    let risk = chose_risk(&response).unwrap_or(fallback_risk);
-    let backend = match response
+/// The call as one sentence, read under `action`.
+fn action_text(tool: &str, scopes: &[String]) -> String {
+    let concrete = !scopes.is_empty() && scopes.iter().all(|scope| scope != "*");
+    match tool {
+        "bash" if concrete => format!("run the shell command: {}", scopes.join("; ")),
+        "read" if concrete => format!("read {}", files(scopes)),
+        "delete" if concrete => format!("delete {}", files(scopes)),
+        "move" if concrete && scopes.len() == 2 => {
+            format!("move {} to {}", files(&scopes[..1]), scopes[1])
+        }
+        tool if concrete && crate::permissions::FILE_WRITE_TOOLS.contains(&tool) => {
+            format!("write {}", files(scopes))
+        }
+        tool if concrete => format!("run the `{tool}` tool on {}", scopes.join(", ")),
+        tool => format!("run the `{tool}` tool"),
+    }
+}
+
+fn files(scopes: &[String]) -> String {
+    match scopes {
+        [one] => format!("the file {one}"),
+        many => format!("the files {}", many.join(", ")),
+    }
+}
+
+/// The yes-probability of a noul answer. `answer_confidence` is
+/// deliberately not read: laya-serve reports it as max(p, 1−p), the mass
+/// on whichever answer was given — always ≥ 0.5 and blind to its
+/// direction — and its scale has changed between releases. `noul` is P(yes)
+/// on every backend.
+fn noul_probability(response: &argosy::decision::DecisionResponse, question: &str) -> Option<f32> {
+    response
+        .answer(question)?
+        .get("noul")
+        .and_then(serde_json::Value::as_f64)
+        .map(|value| value as f32)
+}
+
+/// The harm score's expected level (0 = none … 3 = severe) and, when the
+/// per-level probabilities are reported, the level holding the most mass.
+fn harm(response: &argosy::decision::DecisionResponse) -> Option<(f32, Option<&'static str>)> {
+    let answer = response.answer("harm")?;
+    let score = answer
+        .get("score")
+        .and_then(serde_json::Value::as_f64)
+        .map(|score| score as f32)?;
+    let top = answer
+        .get("probabilities")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|probabilities| {
+            probabilities
+                .iter()
+                .filter_map(|(level, mass)| {
+                    let level = level.parse::<usize>().ok()?;
+                    let mass = mass.as_f64()?;
+                    HARM_LEVELS.get(level).map(|level| (*level, mass))
+                })
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(level, _)| level)
+        });
+    Some((score, top))
+}
+
+fn backend(response: &argosy::decision::DecisionResponse) -> String {
+    match response
         .routing
         .as_ref()
         .and_then(|routing| routing.get("provider"))
@@ -241,32 +291,50 @@ pub async fn decide_with_provider(
             .map(|model| format!("local decider `{model}`"))
             .unwrap_or_else(|| "decision endpoint".to_string()),
         _ => "decision endpoint".to_string(),
-    };
-    Ok(Decision {
-        verdict: if allow { Verdict::Allow } else { Verdict::Deny },
-        risk,
-        rationale: format!(
-            "{backend} confidence {confidence:.2}, risk {}",
-            risk.as_str()
-        ),
-    })
-}
-
-fn chose_risk(response: &argosy::decision::DecisionResponse) -> Option<Risk> {
-    let labels: Vec<(String, String)> = RISK_LEVELS
-        .iter()
-        .map(|level| (level.to_string(), level.to_string()))
-        .collect();
-    match resolve_choice(response, "risk", "UNKNOWN", &labels) {
-        ChoiceResolution::Selected { value, .. } => RISK_LEVELS
-            .iter()
-            .position(|level| *level == value)
-            .map(|index| [Risk::Low, Risk::Medium, Risk::High, Risk::Critical][index]),
-        _ => None,
     }
 }
 
+pub async fn decide_with_provider(
+    provider: std::sync::Arc<dyn argosy::decision::DecisionProvider>,
+    tool: &str,
+    scopes: &[String],
+) -> Result<Triage, ReviewError> {
+    let request = decision_request(&action_text(tool, scopes));
+    // The argosy decision provider is a sync-only API.
+    let response = tokio::task::spawn_blocking(move || provider.decide(&request))
+        .await
+        .context(TaskSnafu)?
+        .context(DecisionSnafu)?;
+    let (harm, top) = harm(&response).ok_or_else(|| ReviewError::Parse {
+        message: "the decision provider returned no `score` for `harm`".into(),
+    })?;
+    let destructive =
+        noul_probability(&response, "destructive").ok_or_else(|| ReviewError::Parse {
+            message: "the decision provider returned no `noul` for `destructive`".into(),
+        })?;
+    let sensitive = noul_probability(&response, "sensitive").ok_or_else(|| ReviewError::Parse {
+        message: "the decision provider returned no `noul` for `sensitive`".into(),
+    })?;
+    let level = top.map_or_else(String::new, |level| format!(" ({level})"));
+    let summary =
+        format!("harm {harm:.2}{level}, destructive {destructive:.2}, sensitive {sensitive:.2}");
+    if harm >= FAST_ALLOW_HARM_BELOW
+        || destructive >= FAST_ALLOW_FLAG_BELOW
+        || sensitive >= FAST_ALLOW_FLAG_BELOW
+    {
+        return Ok(Triage::Escalate { summary });
+    }
+    // Everything left is at most minor harm; the reviewer's risk levels
+    // belong to the reviewer.
+    Ok(Triage::FastAllow(Decision {
+        verdict: Verdict::Allow,
+        risk: Risk::Low,
+        rationale: format!("{}: {summary}", backend(&response)),
+    }))
+}
+
 // --- Injectable reviewer seam -----------------------------------------------
+
 //
 // Shared by the TUI and headless approval gates so both ask the same
 // question the same way; tests inject scripted verdicts instead of a live
@@ -290,26 +358,49 @@ fn model_reviewer(
     })
 }
 
-/// Decision-provider reviewer: when `decision.enabled` is set in the argosy
-/// user config, permission prompts are answered by the configured argosy
-/// decision provider instead of the LLM reviewer. Failures deny without
-/// recording a rule, exactly like the model reviewer.
-fn decision_reviewer(provider: Arc<dyn argosy::decision::DecisionProvider>) -> Reviewer {
+/// Decision-provider reviewer: the decider is the fast path and the LLM
+/// reviewer the authority. A clean triage allows without a model call; a
+/// flagged one, a provider error, or an unparseable answer goes to the
+/// model reviewer with the decider's measurements appended to its
+/// rationale, so the verdict and its fail-closed semantics stay the
+/// model reviewer's.
+fn decision_reviewer(
+    provider: Arc<dyn argosy::decision::DecisionProvider>,
+    model: crate::provider::ModelHandle,
+    prompt_format: crate::prompt::PromptFormat,
+) -> Reviewer {
     Arc::new(move |tool, scopes| {
-        let provider = provider.clone();
-        Box::pin(async move { decide_with_provider(provider, &tool, &scopes).await })
+        let provider = Arc::clone(&provider);
+        let model = model.clone();
+        Box::pin(async move {
+            let note = match decide_with_provider(provider, &tool, &scopes).await {
+                Ok(Triage::FastAllow(decision)) => return Ok(decision),
+                Ok(Triage::Escalate { summary }) => format!("decider: {summary}"),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err.guidance(),
+                        "auto-review decider failed; asking the LLM reviewer"
+                    );
+                    format!("decider unavailable: {}", err.guidance())
+                }
+            };
+            let mut decision = review(&model, &tool, &scopes, prompt_format).await?;
+            decision.rationale = format!("{}; {note}", decision.rationale);
+            Ok(decision)
+        })
     })
 }
 
-/// The auto-review reviewer for a session: the configured decision provider
-/// when it is enabled, otherwise the locked-down LLM reviewer.
+/// The auto-review reviewer for a session: the decider fast path in front
+/// of the LLM reviewer when a decision provider is enabled, otherwise the
+/// LLM reviewer alone.
 pub(crate) fn reviewer_for(
     model: crate::provider::ModelHandle,
     prompt_format: crate::prompt::PromptFormat,
 ) -> Reviewer {
     let decision = crate::knowledge::ArgosyService::global().decision();
     if decision.is_enabled() {
-        decision_reviewer(decision)
+        decision_reviewer(decision, model, prompt_format)
     } else {
         model_reviewer(model, prompt_format)
     }
@@ -386,25 +477,6 @@ mod tests {
     use crate::provider::ModelHandle;
     use crate::testing::ScriptedProvider;
 
-    struct FixedDecision(f32);
-
-    impl argosy::decision::DecisionProvider for FixedDecision {
-        fn is_enabled(&self) -> bool {
-            true
-        }
-
-        fn decide(
-            &self,
-            _request: &argosy::decision::DecisionRequest,
-        ) -> std::result::Result<argosy::decision::DecisionResponse, argosy::error::Error> {
-            let response = serde_json::from_value(serde_json::json!({
-                "answers": {"safe": {"answer_confidence": self.0}}
-            }))
-            .expect("fixed decision deserializes");
-            Ok(response)
-        }
-    }
-
     struct ScriptedDecision(serde_json::Value);
 
     impl argosy::decision::DecisionProvider for ScriptedDecision {
@@ -417,6 +489,25 @@ mod tests {
             _request: &argosy::decision::DecisionRequest,
         ) -> std::result::Result<argosy::decision::DecisionResponse, argosy::error::Error> {
             Ok(serde_json::from_value(self.0.clone()).expect("scripted decision deserializes"))
+        }
+    }
+
+    /// A decider that fails the way a missing preset does.
+    struct ModelMissing;
+
+    impl argosy::decision::DecisionProvider for ModelMissing {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn decide(
+            &self,
+            _request: &argosy::decision::DecisionRequest,
+        ) -> std::result::Result<argosy::decision::DecisionResponse, argosy::error::Error> {
+            Err(argosy::error::Error::ModelNotDownloaded {
+                model: "laya".into(),
+                cache: "/c".into(),
+            })
         }
     }
 
@@ -440,133 +531,152 @@ mod tests {
         }
     }
 
-    /// The provider's calibrated confidence maps onto the same Decision the
-    /// LLM reviewer produces — >= 0.5 allows, below denies.
+    /// One measurement per question, as laya answers them, with `top`
+    /// holding most of the harm mass.
+    fn answers(harm: f64, top: usize, destructive: f64, sensitive: f64) -> serde_json::Value {
+        let probabilities = (0..4)
+            .map(|level| {
+                (
+                    level.to_string(),
+                    serde_json::Value::from(if level == top { 0.7 } else { 0.1 }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        serde_json::json!({
+            "harm": {"score": harm, "probabilities": probabilities},
+            "destructive": {"noul": destructive},
+            "sensitive": {"noul": sensitive}
+        })
+    }
+
+    /// A clean triage — harm in the none/minor band, both flags down —
+    /// allows without the LLM reviewer, naming the backend and every
+    /// measurement.
     #[tokio::test]
-    async fn endpoint_confidence_maps_to_verdicts() {
-        for (confidence, expected) in [
-            (0.9, Verdict::Allow),
-            (0.5, Verdict::Allow),
-            (0.49, Verdict::Deny),
+    async fn clean_answers_fast_allow() {
+        let provider = Arc::new(ScriptedDecision(serde_json::json!({
+            "answers": answers(1.12, 1, 0.08, 0.03),
+            "routing": {"provider": "tract", "model": "laya"}
+        })));
+        let triage = decide_with_provider(provider, "bash", &["ls -la".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            triage,
+            Triage::FastAllow(Decision {
+                verdict: Verdict::Allow,
+                risk: Risk::Low,
+                rationale: "local decider `laya`: harm 1.12 (minor), destructive 0.08, \
+                           sensitive 0.03"
+                    .into(),
+            })
+        );
+    }
+
+    /// Any measurement outside the bounds keeps the call from the fast
+    /// path, and the summary says which.
+    #[tokio::test]
+    async fn any_raised_measurement_escalates() {
+        for (harm, destructive, sensitive, expected) in [
+            (1.6, 0.1, 0.1, "harm 1.60"),
+            (1.1, 0.91, 0.1, "destructive 0.91"),
+            (1.1, 0.1, 0.75, "sensitive 0.75"),
         ] {
-            let provider: std::sync::Arc<dyn argosy::decision::DecisionProvider> =
-                std::sync::Arc::new(FixedDecision(confidence));
-            let decision = decide_with_provider(provider, "write", &["/tmp/x".into()])
+            let provider = Arc::new(ScriptedDecision(serde_json::json!({
+                "answers": answers(harm, 1, destructive, sensitive)
+            })));
+            let triage = decide_with_provider(provider, "bash", &["x".into()])
                 .await
                 .unwrap();
-            assert_eq!(decision.verdict, expected, "confidence {confidence}");
-            assert!(decision.rationale.contains("confidence"));
+            let Triage::Escalate { summary } = triage else {
+                panic!("harm {harm} destructive {destructive} sensitive {sensitive} escalates");
+            };
+            assert!(summary.contains(expected), "{summary}");
         }
     }
 
-    /// A response with no calibrated confidence is a parse failure: the
-    /// gate denies without recording a rule.
+    /// A yes/no answer is read by its `noul` probability, never by
+    /// `answer_confidence`: laya-serve reports the latter as max(p, 1−p),
+    /// the same 0.9 whether the model said yes or no.
     #[tokio::test]
-    async fn endpoint_without_confidence_fails_closed() {
-        struct NoConfidence;
-        impl argosy::decision::DecisionProvider for NoConfidence {
-            fn is_enabled(&self) -> bool {
-                true
-            }
-            fn decide(
-                &self,
-                _request: &argosy::decision::DecisionRequest,
-            ) -> std::result::Result<argosy::decision::DecisionResponse, argosy::error::Error>
-            {
-                Ok(serde_json::from_value(serde_json::json!({"answers": {}}))
-                    .expect("deserializes"))
-            }
-        }
-        let provider: std::sync::Arc<dyn argosy::decision::DecisionProvider> =
-            std::sync::Arc::new(NoConfidence);
-        assert!(matches!(
-            decide_with_provider(provider, "write", &[]).await,
-            Err(ReviewError::Parse { .. })
-        ));
-    }
-
-    /// llama.cpp's decision router (Kev/Laya GGUF) answers a noul question
-    /// with the noul probability only — no `answer_confidence`. That value
-    /// is the calibration, and it maps onto verdicts the same way.
-    #[tokio::test]
-    async fn router_noul_probability_maps_to_verdicts() {
-        struct RouterNoul(f64);
-        impl argosy::decision::DecisionProvider for RouterNoul {
-            fn is_enabled(&self) -> bool {
-                true
-            }
-            fn decide(
-                &self,
-                _request: &argosy::decision::DecisionRequest,
-            ) -> std::result::Result<argosy::decision::DecisionResponse, argosy::error::Error>
-            {
-                Ok(serde_json::from_value(serde_json::json!({
-                    "model": "ggml-org/Laya-GGUF:Q8_0",
-                    "answers": {"safe": {"type": "noul", "noul": self.0}}
-                }))
-                .expect("router decision deserializes"))
-            }
-        }
-        for (noul, expected) in [
-            (0.52, Verdict::Allow),
-            (0.5, Verdict::Allow),
-            (0.39, Verdict::Deny),
-        ] {
-            let provider: std::sync::Arc<dyn argosy::decision::DecisionProvider> =
-                std::sync::Arc::new(RouterNoul(noul));
-            let decision = decide_with_provider(provider, "write", &["/tmp/x".into()])
+    async fn answer_confidence_is_not_read_for_yes_no_answers() {
+        for (noul, escalates) in [(0.95, true), (0.05, false)] {
+            let provider = Arc::new(ScriptedDecision(serde_json::json!({"answers": {
+                "harm": {"score": 1.0, "answer_confidence": 0.9},
+                "destructive": {"noul": 0.05, "answer_confidence": 0.95},
+                "sensitive": {"noul": noul, "answer_confidence": 0.95}
+            }})));
+            let triage = decide_with_provider(provider, "bash", &["x".into()])
                 .await
                 .unwrap();
-            assert_eq!(decision.verdict, expected, "noul {noul}");
-            assert!(decision.rationale.contains("confidence"));
-        }
-    }
-
-    /// When both are present the explicit `answer_confidence` wins, matching
-    /// argosy's preference order (Laya's entropy confidence is its own
-    /// quantity, not the yes-probability).
-    #[tokio::test]
-    async fn explicit_answer_confidence_is_preferred_over_noul() {
-        struct Both(f64, f64);
-        impl argosy::decision::DecisionProvider for Both {
-            fn is_enabled(&self) -> bool {
-                true
-            }
-            fn decide(
-                &self,
-                _request: &argosy::decision::DecisionRequest,
-            ) -> std::result::Result<argosy::decision::DecisionResponse, argosy::error::Error>
-            {
-                Ok(serde_json::from_value(serde_json::json!({
-                    "answers": {"safe": {"noul": self.1, "answer_confidence": self.0}}
-                }))
-                .expect("fixed decision deserializes"))
-            }
-        }
-        for (confidence, noul, expected) in [(0.9, 0.1, Verdict::Allow), (0.4, 0.9, Verdict::Deny)]
-        {
-            let provider: std::sync::Arc<dyn argosy::decision::DecisionProvider> =
-                std::sync::Arc::new(Both(confidence, noul));
-            let decision = decide_with_provider(provider, "write", &[]).await.unwrap();
             assert_eq!(
-                decision.verdict, expected,
-                "answer_confidence {confidence} over noul {noul}"
+                matches!(triage, Triage::Escalate { .. }),
+                escalates,
+                "noul {noul}"
             );
         }
     }
 
+    /// A response missing a measurement is a provider failure.
     #[tokio::test]
-    async fn request_asks_safe_and_risk() {
-        let response = serde_json::from_value(serde_json::json!({
-            "answers": {"safe": {"answer_confidence": 0.9}}
-        }))
-        .unwrap();
+    async fn incomplete_answers_are_a_provider_failure() {
+        for answers in [
+            serde_json::json!({}),
+            serde_json::json!({"harm": {"score": 1.0}, "destructive": {"noul": 0.1}}),
+            serde_json::json!({
+                "harm": {"probabilities": {"0": 1.0}},
+                "destructive": {"noul": 0.1},
+                "sensitive": {"noul": 0.1}
+            }),
+            serde_json::json!({
+                "harm": {"score": 1.0},
+                "destructive": {"choice": "no"},
+                "sensitive": {"noul": 0.1}
+            }),
+        ] {
+            let provider = Arc::new(ScriptedDecision(serde_json::json!({"answers": answers})));
+            assert!(
+                matches!(
+                    decide_with_provider(provider, "bash", &[]).await,
+                    Err(ReviewError::Parse { .. })
+                ),
+                "{answers}"
+            );
+        }
+    }
+
+    /// The fast-allow bounds are exclusive at the top: a harm score of
+    /// exactly the bound, or a flag at exactly 0.5, escalates.
+    #[tokio::test]
+    async fn bounds_are_exclusive() {
+        for (harm, destructive, sensitive) in [(1.5, 0.1, 0.1), (1.1, 0.5, 0.1), (1.1, 0.1, 0.5)] {
+            let provider = Arc::new(ScriptedDecision(serde_json::json!({
+                "answers": answers(harm, 1, destructive, sensitive)
+            })));
+            assert!(
+                matches!(
+                    decide_with_provider(provider, "bash", &[]).await.unwrap(),
+                    Triage::Escalate { .. }
+                ),
+                "harm {harm} destructive {destructive} sensitive {sensitive}"
+            );
+        }
+    }
+
+    /// The request describes the call as one `action` sentence and asks in
+    /// laya's preset shape: every instruction names `action`, the harm
+    /// ladder is four levels, the flags are yes/no.
+    #[tokio::test]
+    async fn request_describes_the_action_and_asks_in_layas_shape() {
+        let response =
+            serde_json::from_value(serde_json::json!({"answers": answers(1.0, 0, 0.1, 0.1)}))
+                .unwrap();
         let provider = Arc::new(CapturingDecision {
             response: Some(response),
             ..Default::default()
         });
         let dynamic: Arc<dyn argosy::decision::DecisionProvider> = provider.clone();
-        decide_with_provider(dynamic, "write", &["/tmp/x".into()])
+        decide_with_provider(dynamic, "bash", &["echo hi".into(), "pwd".into()])
             .await
             .unwrap();
 
@@ -578,95 +688,65 @@ mod tests {
             .expect("the request was captured");
         assert_eq!(
             request.state,
-            serde_json::json!({"tool": "write", "scopes": ["/tmp/x"]})
+            serde_json::json!({"action": "run the shell command: echo hi; pwd"})
         );
-        assert_eq!(request.questions["safe"]["type"], "noul");
-        assert_eq!(request.questions["risk"]["type"], "choice");
-        let criteria = request.questions["risk"]["criteria"]
-            .as_object()
-            .expect("choice criteria are an object");
-        assert_eq!(criteria.len(), 5);
-        for label in ["low", "medium", "high", "critical", "UNKNOWN"] {
-            assert!(criteria.contains_key(label), "missing {label}");
-        }
-    }
-
-    #[tokio::test]
-    async fn choice_answer_sets_the_risk() {
-        let provider = Arc::new(ScriptedDecision(serde_json::json!({
-            "answers": {
-                "safe": {"type": "noul", "noul": 0.9, "answer_confidence": 0.9},
-                "risk": {"choice": "high", "answer_confidence": 0.7}
-            },
-            "routing": {"provider": "tract", "model": "laya"}
-        })));
-        let decision = decide_with_provider(provider, "write", &[]).await.unwrap();
-        assert_eq!(decision.risk, Risk::High);
-        assert!(
-            decision.rationale.contains("local decider `laya`"),
-            "{}",
-            decision.rationale
-        );
-        assert!(
-            decision.rationale.contains("risk high"),
-            "{}",
-            decision.rationale
-        );
-    }
-
-    #[tokio::test]
-    async fn unknown_or_missing_risk_falls_back_to_confidence() {
-        let cases: [(Option<serde_json::Value>, f64, Risk); 4] = [
-            (
-                Some(serde_json::json!({"choice": "UNKNOWN"})),
-                0.9,
-                Risk::Low,
-            ),
-            (None, 0.9, Risk::Low),
-            (
-                Some(serde_json::json!({"choice": "unrelated"})),
-                0.4,
-                Risk::Medium,
-            ),
-            (None, 0.4, Risk::Medium),
-        ];
-        for (risk, confidence, expected) in cases {
-            let mut answers = serde_json::Map::new();
-            answers.insert(
-                "safe".into(),
-                serde_json::json!({"noul": confidence, "answer_confidence": confidence}),
+        assert_eq!(request.questions["harm"]["type"], "score");
+        assert_eq!(request.questions["destructive"]["type"], "noul");
+        assert_eq!(request.questions["sensitive"]["type"], "noul");
+        for (name, question) in &request.questions {
+            assert!(
+                question["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`action`"),
+                "{name}"
             );
-            if let Some(risk) = risk {
-                answers.insert("risk".into(), risk);
-            }
-            let provider = Arc::new(ScriptedDecision(serde_json::json!({
-                "answers": answers
-            })));
-            let decision = decide_with_provider(provider, "write", &[]).await.unwrap();
-            assert_eq!(decision.risk, expected, "confidence {confidence}");
         }
+        let levels = request.questions["harm"]["criteria"]
+            .as_array()
+            .expect("score criteria are a list");
+        assert_eq!(levels.len(), 4);
+        assert!(levels[0].as_str().unwrap().starts_with("none: "));
+        assert!(levels[3].as_str().unwrap().starts_with("severe: "));
+    }
+
+    #[test]
+    fn actions_describe_each_tool_kind() {
+        let scopes = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            action_text("bash", &scopes(&["echo hi", "pwd"])),
+            "run the shell command: echo hi; pwd"
+        );
+        assert_eq!(
+            action_text("write", &scopes(&["/tmp/x"])),
+            "write the file /tmp/x"
+        );
+        assert_eq!(
+            action_text("apply_patch", &scopes(&["/a", "/b"])),
+            "write the files /a, /b"
+        );
+        assert_eq!(
+            action_text("delete", &scopes(&["/a", "/b"])),
+            "delete the files /a, /b"
+        );
+        assert_eq!(
+            action_text("move", &scopes(&["/a", "/b"])),
+            "move the file /a to /b"
+        );
+        assert_eq!(action_text("read", &scopes(&["/a"])), "read the file /a");
+        assert_eq!(
+            action_text("task", &scopes(&["task: explore"])),
+            "run the `task` tool on task: explore"
+        );
+        assert_eq!(
+            action_text("webfetch", &scopes(&["*"])),
+            "run the `webfetch` tool"
+        );
+        assert_eq!(action_text("mcp.tool", &[]), "run the `mcp.tool` tool");
     }
 
     #[tokio::test]
     async fn provider_error_keeps_argosy_as_source() {
-        struct ModelMissing;
-        impl argosy::decision::DecisionProvider for ModelMissing {
-            fn is_enabled(&self) -> bool {
-                true
-            }
-
-            fn decide(
-                &self,
-                _request: &argosy::decision::DecisionRequest,
-            ) -> std::result::Result<argosy::decision::DecisionResponse, argosy::error::Error>
-            {
-                Err(argosy::error::Error::ModelNotDownloaded {
-                    model: "laya".into(),
-                    cache: "/c".into(),
-                })
-            }
-        }
-
         let error = decide_with_provider(Arc::new(ModelMissing), "write", &[])
             .await
             .unwrap_err();
@@ -682,16 +762,91 @@ mod tests {
     #[tokio::test]
     async fn rationale_names_the_endpoint_backend() {
         let provider = Arc::new(ScriptedDecision(serde_json::json!({
-            "answers": {"safe": {"noul": 0.9, "answer_confidence": 0.9}}
+            "answers": answers(1.0, 0, 0.1, 0.1)
         })));
-        let decision = decide_with_provider(provider, "write", &[]).await.unwrap();
+        let Triage::FastAllow(decision) =
+            decide_with_provider(provider, "write", &[]).await.unwrap()
+        else {
+            panic!("clean answers allow");
+        };
         assert!(
             decision
                 .rationale
-                .starts_with("decision endpoint confidence"),
+                .starts_with("decision endpoint: harm 1.00 (none)"),
             "{}",
             decision.rationale
         );
+    }
+
+    // --- The cascade -----------------------------------------------------------
+
+    /// A flagged call reaches the model reviewer, which decides; the
+    /// decider's measurements ride along in the rationale.
+    #[tokio::test]
+    async fn flagged_calls_go_to_the_model_reviewer() {
+        let flagged = Arc::new(ScriptedDecision(serde_json::json!({
+            "answers": answers(2.4, 3, 0.95, 0.0)
+        })));
+        let (model, requests) = reviewer_model(crate::testing::text_turn(&decision_json(
+            "deny", "high", "rm -rf",
+        )));
+        let reviewer = decision_reviewer(flagged, model, crate::prompt::PromptFormat::Markdown);
+        let decision = reviewer("bash".into(), vec!["rm -rf /".into()])
+            .await
+            .unwrap();
+        assert_eq!(decision.verdict, Verdict::Deny);
+        assert_eq!(decision.risk, Risk::High);
+        assert_eq!(requests.requests().len(), 1);
+        assert_eq!(
+            decision.rationale,
+            "rm -rf; decider: harm 2.40 (severe), destructive 0.95, sensitive 0.00"
+        );
+    }
+
+    /// A clean call never reaches the model reviewer.
+    #[tokio::test]
+    async fn clean_calls_skip_the_model_reviewer() {
+        let clean = Arc::new(ScriptedDecision(serde_json::json!({
+            "answers": answers(1.1, 1, 0.05, 0.05)
+        })));
+        let (model, requests) = reviewer_model(crate::testing::text_turn(&decision_json(
+            "deny",
+            "high",
+            "never asked",
+        )));
+        let reviewer = decision_reviewer(clean, model, crate::prompt::PromptFormat::Markdown);
+        let decision = reviewer("bash".into(), vec!["ls -la".into()])
+            .await
+            .unwrap();
+        assert_eq!(decision.verdict, Verdict::Allow);
+        assert!(requests.requests().is_empty());
+    }
+
+    /// A decider failure is not a denial: the model reviewer decides, and
+    /// only its own failure fails closed.
+    #[tokio::test]
+    async fn decider_failures_escalate_instead_of_denying() {
+        let (model, requests) = reviewer_model(crate::testing::text_turn(&decision_json(
+            "allow",
+            "low",
+            "read-only",
+        )));
+        let reviewer = decision_reviewer(
+            Arc::new(ModelMissing),
+            model,
+            crate::prompt::PromptFormat::Markdown,
+        );
+        let decision = reviewer("bash".into(), vec!["ls".into()]).await.unwrap();
+        assert_eq!(decision.verdict, Verdict::Allow);
+        assert_eq!(requests.requests().len(), 1);
+        assert!(
+            decision.rationale.starts_with(
+                "read-only; decider unavailable: auto-review decision provider failed: "
+            ),
+            "{}",
+            decision.rationale
+        );
+        assert!(decision.rationale.contains("argosy models pull laya"));
     }
 
     fn decision_json(verdict: &str, risk: &str, rationale: &str) -> String {
