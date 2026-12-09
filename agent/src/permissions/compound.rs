@@ -158,6 +158,99 @@ pub fn permission_scopes(command: &str) -> Option<BashScopes> {
     })
 }
 
+/// Check that parsed scopes cover a short chain of standalone commands.
+/// Only text filters can receive piped data on this fast path.
+pub(crate) fn can_triage_components(command: &str, scopes: &[String]) -> bool {
+    if !(2..=6).contains(&scopes.len()) {
+        return false;
+    }
+    let mut rest = command.trim();
+    let mut piped = false;
+    for (index, scope) in scopes.iter().enumerate() {
+        let Some(name) = scope.split_ascii_whitespace().next() else {
+            return false;
+        };
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || scope.len() > 256
+            || scope.contains([
+                '\n', '\r', '$', '`', '<', '>', ';', '|', '&', '(', ')', '{', '}',
+            ])
+            || segment_delegates(scope)
+            || matches!(
+                name,
+                "alias"
+                    | "builtin"
+                    | "cd"
+                    | "command"
+                    | "declare"
+                    | "enable"
+                    | "export"
+                    | "for"
+                    | "function"
+                    | "getopts"
+                    | "hash"
+                    | "if"
+                    | "let"
+                    | "local"
+                    | "mapfile"
+                    | "popd"
+                    | "pushd"
+                    | "read"
+                    | "readarray"
+                    | "readonly"
+                    | "set"
+                    | "shift"
+                    | "shopt"
+                    | "source"
+                    | "time"
+                    | "trap"
+                    | "typeset"
+                    | "ulimit"
+                    | "umask"
+                    | "unalias"
+                    | "unset"
+                    | "until"
+                    | "while"
+                    | "case"
+                    | "select"
+                    | "coproc"
+            )
+            || (name == "printf"
+                && scope[name.len()..]
+                    .trim_start()
+                    .trim_start_matches(['\'', '"', '\\'])
+                    .starts_with('-'))
+            || (piped
+                && !matches!(
+                    name,
+                    "cut" | "grep" | "head" | "tail" | "tr" | "uniq" | "wc"
+                )
+                && scope != "sort")
+        {
+            return false;
+        }
+        let Some(suffix) = rest.strip_prefix(scope) else {
+            return false;
+        };
+        if index + 1 == scopes.len() {
+            return matches!(suffix.trim(), "" | ";");
+        }
+        let suffix = suffix.trim_start_matches([' ', '\t', '\r']);
+        let Some(separator) = ["&&", "||", "|&", "|", ";", "\n"]
+            .into_iter()
+            .find(|separator| suffix.starts_with(separator))
+        else {
+            return false;
+        };
+        piped = matches!(separator, "|" | "|&");
+        rest = suffix[separator.len()..].trim_start();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +282,34 @@ mod tests {
             scopes("cat foo.txt | grep bar | wc -l").scopes,
             vec!["cat foo.txt", "grep bar", "wc -l"]
         );
+    }
+
+    #[test]
+    fn component_triage_preserves_shell_context() {
+        for (command, eligible) in [
+            ("git status --short; git diff --stat", true),
+            ("git log --oneline | head -5 | wc -l", true),
+            ("printf '%s\\n' hello | sort | uniq", true),
+            ("git status --short\npwd", true),
+            ("git status &&\n  git diff --stat", true),
+            ("git status | tee result.txt", false),
+            ("git status | sort -o output.txt", false),
+            ("cat script.txt | python3", false),
+            ("echo $(uname); git status", false),
+            ("cd other && git status", false),
+            ("printf -v x '%s' value; git status", false),
+            ("git status >/tmp/result; git diff", false),
+            ("echo 'a;b'; git status", false),
+            ("git status & git diff", false),
+            ("if true; then pwd; fi; git status", false),
+        ] {
+            let parsed = scopes(command);
+            assert_eq!(
+                !parsed.force_prompt && can_triage_components(command, &parsed.scopes),
+                eligible,
+                "{command}"
+            );
+        }
     }
 
     #[test]

@@ -342,6 +342,29 @@ pub async fn decide_with_provider(
     }))
 }
 
+async fn triage_shell_components(
+    provider: &Arc<dyn argosy::decision::DecisionProvider>,
+    scopes: &[String],
+) -> Result<Triage, ReviewError> {
+    for (index, scope) in scopes.iter().enumerate() {
+        match decide_with_provider(Arc::clone(provider), "bash", std::slice::from_ref(scope))
+            .await?
+        {
+            Triage::FastAllow(_) => {}
+            Triage::Escalate { summary } => {
+                return Ok(Triage::Escalate {
+                    summary: format!("shell component {} (`{scope}`): {summary}", index + 1),
+                });
+            }
+        }
+    }
+    Ok(Triage::FastAllow(Decision {
+        verdict: Verdict::Allow,
+        risk: Risk::Low,
+        rationale: format!("decider cleared all {} shell components", scopes.len()),
+    }))
+}
+
 // --- Injectable reviewer seam -----------------------------------------------
 
 //
@@ -352,7 +375,10 @@ pub async fn decide_with_provider(
 #[derive(Debug, PartialEq)]
 pub(crate) enum ReviewInput {
     Scopes,
-    Shell(String),
+    Shell {
+        command: String,
+        triage_components: bool,
+    },
     Arguments(String),
 }
 
@@ -369,7 +395,11 @@ impl ReviewInput {
                 || command.trim().contains('\n')
                 || !matches!(scopes, [scope] if scope == command.trim()))
         {
-            return Self::Shell(command.to_owned());
+            return Self::Shell {
+                command: command.to_owned(),
+                triage_components: !force_prompt
+                    && crate::permissions::bash::can_triage_components(command, scopes),
+            };
         }
         if crate::permissions::FILE_WRITE_TOOLS.contains(&tool)
             || scopes.is_empty()
@@ -416,12 +446,19 @@ fn decision_reviewer(
         let provider = Arc::clone(&provider);
         let model = model.clone();
         Box::pin(async move {
-            if input != ReviewInput::Scopes {
-                let message = review_message(&tool, &scopes, &input, None)?;
-                return review_with_deadline(&model, message, prompt_format, REVIEWER_DEADLINE)
-                    .await;
-            }
-            let note = match decide_with_provider(provider, &tool, &scopes).await {
+            let triage = match &input {
+                ReviewInput::Scopes => decide_with_provider(provider, &tool, &scopes).await,
+                ReviewInput::Shell {
+                    triage_components: true,
+                    ..
+                } => triage_shell_components(&provider, &scopes).await,
+                _ => {
+                    let message = review_message(&tool, &scopes, &input, None)?;
+                    return review_with_deadline(&model, message, prompt_format, REVIEWER_DEADLINE)
+                        .await;
+                }
+            };
+            let note = match triage {
                 Ok(Triage::FastAllow(decision)) => return Ok(decision),
                 Ok(Triage::Escalate { summary }) => format!("decider: {summary}"),
                 Err(err) => {
@@ -476,7 +513,7 @@ fn review_message(
         .map(|note| format!("\nAdvisory triage (not a verdict): {note}\n"))
         .unwrap_or_default();
     let action = match input {
-        ReviewInput::Shell(script) => format!("Original shell command:\n{script}"),
+        ReviewInput::Shell { command, .. } => format!("Original shell command:\n{command}"),
         ReviewInput::Scopes | ReviewInput::Arguments(_) => {
             let scope_list = if scopes.is_empty() {
                 "(none)".to_string()
@@ -969,10 +1006,14 @@ mod tests {
             } else {
                 model_reviewer(model, format)
             };
-            let scopes = vec!["git add -- agent/src/auto_review.rs".into()];
-            let decision = reviewer("bash".into(), scopes, ReviewInput::Shell(script.into()))
-                .await
-                .unwrap();
+            let parsed = crate::permissions::bash::permission_scopes(script).unwrap();
+            let input = ReviewInput::for_call(
+                "bash",
+                &parsed.scopes,
+                parsed.force_prompt,
+                &serde_json::json!({"command": script}),
+            );
+            let decision = reviewer("bash".into(), parsed.scopes, input).await.unwrap();
             assert_eq!(decision.verdict, Verdict::Allow);
             let prompt = ext::text(&requests.requests()[0].messages[0]);
             assert!(
@@ -982,6 +1023,89 @@ mod tests {
             assert!(!prompt.contains("Advisory triage"), "{prompt}");
         }
         assert!(provider.request.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn each_shell_component_must_clear_triage_or_the_whole_chain_is_reviewed() {
+        struct ChainDecider {
+            actions: std::sync::Mutex<Vec<String>>,
+            flag_second: bool,
+        }
+        impl argosy::decision::DecisionProvider for ChainDecider {
+            fn is_enabled(&self) -> bool {
+                true
+            }
+
+            fn decide(
+                &self,
+                request: &argosy::decision::DecisionRequest,
+            ) -> Result<argosy::decision::DecisionResponse, argosy::error::Error> {
+                let mut actions = self.actions.lock().unwrap();
+                actions.push(request.state["action"].as_str().unwrap().to_owned());
+                let harm = if actions.len() == 2 && self.flag_second {
+                    2.1
+                } else {
+                    1.1
+                };
+                Ok(serde_json::from_value(serde_json::json!({
+                    "answers": answers(harm, 1, 0.1, 0.1)
+                }))
+                .unwrap())
+            }
+        }
+        for (command, expected) in [
+            (
+                "git status --short; git diff --stat",
+                ["git status --short", "git diff --stat"],
+            ),
+            (
+                "git log --oneline | head -5",
+                ["git log --oneline", "head -5"],
+            ),
+        ] {
+            for flag_second in [false, true] {
+                let provider = Arc::new(ChainDecider {
+                    actions: Default::default(),
+                    flag_second,
+                });
+                let (model, requests) = reviewer_model(crate::testing::text_turn(&decision_json(
+                    "deny",
+                    "high",
+                    "scripted reviewer rejection",
+                )));
+                let reviewer = decision_reviewer(
+                    provider.clone(),
+                    model,
+                    crate::prompt::PromptFormat::Markdown,
+                );
+                let parsed = crate::permissions::bash::permission_scopes(command).unwrap();
+                let input = ReviewInput::for_call(
+                    "bash",
+                    &parsed.scopes,
+                    parsed.force_prompt,
+                    &serde_json::json!({"command": command}),
+                );
+                let decision = reviewer("bash".into(), parsed.scopes, input).await.unwrap();
+                assert_eq!(
+                    *provider.actions.lock().unwrap(),
+                    expected.map(|scope| format!("run the shell command: {scope}"))
+                );
+                let requests = requests.requests();
+                if flag_second {
+                    assert_eq!(decision.verdict, Verdict::Deny);
+                    assert_eq!(requests.len(), 1);
+                    let prompt = ext::text(&requests[0].messages[0]);
+                    assert!(prompt.contains(command), "{prompt}");
+                    assert!(
+                        prompt.contains(&format!("shell component 2 (`{}`)", expected[1])),
+                        "{prompt}"
+                    );
+                } else {
+                    assert_eq!(decision.verdict, Verdict::Allow);
+                    assert!(requests.is_empty());
+                }
+            }
+        }
     }
 
     #[tokio::test]

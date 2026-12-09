@@ -1161,3 +1161,54 @@ async fn bedrock_serves_the_auto_review_llm_path() {
         );
     }
 }
+
+#[tokio::test]
+async fn bedrock_reviewer_retries_a_disabled_thinking_rejection_with_adaptive_thinking() {
+    let reject = Reply::json(
+        400,
+        serde_json::json!({"message": "thinking.type: disabled is not supported for this model. Use adaptive thinking instead."}),
+    );
+    let verdict = r#"{"verdict":"allow","risk":"low","rationale":"read-only"}"#;
+    let server = MockServer::spawn(vec![
+        reject,
+        sse_reply(scripts::anthropic_text(verdict, Usage::new(10, 5))),
+    ])
+    .await;
+    let config = Config::parse(&format!(
+        "provider \"t\" {{ kind = \"amazon-bedrock\"\n\
+           endpoint_url = \"http://127.0.0.1:{}\"\n\
+           region = \"us-east-1\"\n\
+           discover_models = false\n\
+           model \"anthropic.claude\" {{ protocol = \"anthropic_messages\" }} }}",
+        server.port()
+    ))
+    .unwrap();
+    let provider = &config.providers["t"];
+    let handle = ProviderHandle::from_config_with(provider, None, &injected_key)
+        .await
+        .unwrap();
+    let model = handle
+        .model(provider, None, None, "anthropic.claude")
+        .await
+        .unwrap();
+    assert!(!model.model.thinking_required());
+    let decision = crate::auto_review::review(
+        &model,
+        "bash",
+        &["git status --short".into()],
+        config.agent.prompt_format,
+    )
+    .await
+    .unwrap();
+    assert_eq!(decision.verdict, crate::auto_review::Verdict::Allow);
+    assert!(
+        !model.model.thinking_required(),
+        "the retry must not mutate the conversation model"
+    );
+    let requests = server.recorded();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0].body["thinking"]["type"], "adaptive");
+    assert_eq!(requests[1].body["thinking"]["type"], "adaptive");
+    assert_eq!(requests[0].body["messages"], requests[1].body["messages"]);
+    assert!(requests.iter().all(|req| req.body["tools"].is_null()));
+}

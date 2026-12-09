@@ -221,7 +221,6 @@ pub async fn complete_text(
 ) -> Result<String> {
     let wire =
         crate::harness::view::shape_messages(messages.to_vec(), handle.relocates_tool_images());
-    let model = handle.model.clone();
     let mut options = animist::provider::RequestOptions::builder().build();
     // Aux calls carry no user preference; a model that refuses to answer
     // without reasoning (Bedrock validates the field server-side) needs a
@@ -234,12 +233,36 @@ pub async fn complete_text(
     if handle.moves_system_to_preamble() {
         options.system_message_policy = animist::provider::SystemMessagePolicy::MoveToPreamble;
     }
+    let model = handle.model.clone();
+    let result = complete_text_once(model.clone(), &wire, system, options.clone()).await;
+    if options.thinking != animist::provider::ThinkingConfig::Off
+        || !result
+            .as_ref()
+            .err()
+            .is_some_and(bedrock_requires_enabled_thinking)
+    {
+        return result;
+    }
+    // Bedrock can require thinking even when the listing omits that capability.
+    // Only a rejected request is retried; the override is local to this call.
+    let mut model = model;
+    model.overrides.thinking = Some(ThinkingSupport::Required);
+    options.thinking = animist::provider::ThinkingConfig::Adaptive;
+    complete_text_once(model, &wire, system, options).await
+}
+
+async fn complete_text_once(
+    model: Model,
+    wire: &[crate::history::Message],
+    system: &str,
+    options: animist::provider::RequestOptions,
+) -> Result<String> {
     let mut exchange = animist::provider::InferenceExchange::new(move |event_tx| {
         let model = model.clone();
         async move {
             model
                 .provider
-                .stream_message(&model, &wire, system, &[], &event_tx, options)
+                .stream_message(&model, wire, system, &[], &event_tx, options)
                 .await
         }
     });
@@ -276,34 +299,7 @@ const FAILURE_BODY_LIMIT: usize = 1024;
 /// message naming the rejected field.
 pub(crate) fn provider_failure_text(error: &crate::error::Error) -> String {
     let mut text = error.to_string();
-    // `ProviderClient` boxes its source behind `Box<dyn Error>`, which the
-    // snafu chain does not surface, and animist's transparent Bedrock
-    // variant hides its own source the same way, so both steps destructure.
-    let root: &dyn std::error::Error = match error {
-        crate::error::Error::ProviderClient { source } => source.as_ref(),
-        _ => return text,
-    };
-    let mut provider = root.downcast_ref::<animist::provider::ProviderError>();
-    let mut source = Some(root);
-    let body = loop {
-        if let Some(animist::provider::bedrock::BedrockError::Http { body, .. }) =
-            source.and_then(|err| err.downcast_ref())
-        {
-            break Some(body);
-        }
-        if let Some(animist::provider::ProviderError::Bedrock {
-            source: animist::provider::bedrock::BedrockError::Http { body, .. },
-        }) = provider
-        {
-            break Some(body);
-        }
-        source = source.and_then(|err| err.source());
-        provider = None;
-        if source.is_none() {
-            break None;
-        }
-    };
-    if let Some(body) = body {
+    if let Some(animist::provider::bedrock::BedrockError::Http { body, .. }) = bedrock_http(error) {
         let body = String::from_utf8_lossy(body);
         let body = body.trim();
         if !body.is_empty() && !text.contains(body) {
@@ -316,6 +312,48 @@ pub(crate) fn provider_failure_text(error: &crate::error::Error) -> String {
         }
     }
     text
+}
+
+fn bedrock_http(error: &crate::error::Error) -> Option<&animist::provider::bedrock::BedrockError> {
+    use animist::provider::{ProviderError, bedrock::BedrockError};
+
+    // `ProviderClient` boxes its source behind `Box<dyn Error>`, which the
+    // snafu chain does not surface, and animist's transparent Bedrock
+    // variant hides its own source the same way, so both steps destructure.
+    let crate::error::Error::ProviderClient { source } = error else {
+        return None;
+    };
+    let mut source: &dyn std::error::Error = source.as_ref();
+    loop {
+        if let Some(http @ BedrockError::Http { .. }) = source.downcast_ref() {
+            return Some(http);
+        }
+        if let Some(ProviderError::Bedrock {
+            source: http @ BedrockError::Http { .. },
+        }) = source.downcast_ref()
+        {
+            return Some(http);
+        }
+        source = source.source()?;
+    }
+}
+
+fn bedrock_requires_enabled_thinking(error: &crate::error::Error) -> bool {
+    let Some(animist::provider::bedrock::BedrockError::Http {
+        status: 400, body, ..
+    }) = bedrock_http(error)
+    else {
+        return false;
+    };
+    let reason = String::from_utf8_lossy(body).to_ascii_lowercase();
+    reason.contains("thinking")
+        && (reason.contains("thinking is required")
+            || reason.contains("thinking must be enabled")
+            || reason.contains("thinking cannot be disabled")
+            || (reason.contains("disabled")
+                && ["not supported", "not allowed", "expected", "must be"]
+                    .iter()
+                    .any(|word| reason.contains(word))))
 }
 
 // --- Construction --------------------------------------------------------------
@@ -1062,6 +1100,24 @@ mod tests {
             }),
         };
         assert_eq!(provider_failure_text(&other), other.to_string());
+    }
+
+    #[test]
+    fn bedrock_adaptive_retry_only_matches_rejected_disabled_thinking() {
+        assert!(bedrock_requires_enabled_thinking(&bedrock_http_error(
+            400,
+            r#"{"message":"thinking.type: disabled is not allowed"}"#,
+        )));
+        for (status, message) in [
+            (429, "thinking is required"),
+            (400, "max_tokens is not supported"),
+            (400, "thinking budget must be at least 1024"),
+            (400, "thinking is not supported for this model"),
+        ] {
+            assert!(!bedrock_requires_enabled_thinking(&bedrock_http_error(
+                status, message
+            )));
+        }
     }
 
     // --- aux completions ---

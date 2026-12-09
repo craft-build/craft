@@ -25,6 +25,7 @@ use rules::{rule_matches_scope, rule_reaches};
 /// Tree-sitter bash parsing that splits compound commands into per-command
 /// scopes.
 pub mod bash {
+    pub(crate) use super::compound::can_triage_components;
     pub use super::compound::{BashScopes, permission_scopes};
 }
 

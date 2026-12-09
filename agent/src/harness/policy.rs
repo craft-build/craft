@@ -1051,7 +1051,13 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let scripted = scripted_reviewer(verdict, Arc::clone(&calls));
             let reviewer: Reviewer = Arc::new(move |tool, scopes, input| {
-                assert_eq!(input, ReviewInput::Shell(command.into()));
+                assert_eq!(
+                    input,
+                    ReviewInput::Shell {
+                        command: command.into(),
+                        triage_components: false
+                    }
+                );
                 assert_eq!(
                     scopes,
                     ["printf '%s\\n' 'first\nsecond'", "touch review-marker"]
