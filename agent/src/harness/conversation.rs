@@ -459,6 +459,7 @@ impl<'a> ConversationBuilder<'a> {
                 policy,
                 Arc::clone(&settings),
                 write_root.clone(),
+                workspace.clone(),
                 Arc::clone(&guardrails),
                 sink.clone(),
             )),

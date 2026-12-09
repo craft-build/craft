@@ -785,14 +785,7 @@ pub(super) async fn run_turn(ctx: TurnCtx, text: String, images: Vec<history::Co
             let _ = tx.send(AgentEvent::ThinkingChanged(effective));
         }
     }
-    // Per-turn mode (Tab toggle, plan implementation) and the plan-file
-    // exception: the one write target allowed outside the workspace,
-    // session-scoped so the Build-mode turn that implements the plan keeps
-    // access to it (also after a context clear).
-    conversation.update_settings(|settings| settings.mode = mode.clone());
-    if let Some(plan) = mode.plan_path() {
-        kit.workspace.set_plan_path(Some(plan.to_path_buf()));
-    }
+    conversation.update_settings(|settings| settings.mode = mode);
     // The first prompt must not ship without MCP tools, but a hung
     // server cannot block forever — the gate times out and the turn
     // proceeds with whatever has landed. Esc skips the wait (and the

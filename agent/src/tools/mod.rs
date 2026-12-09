@@ -402,7 +402,7 @@ impl Workspace {
         *self.plan_path.write().unwrap_or_else(|e| e.into_inner()) = path;
     }
 
-    fn plan_target(&self, requested: &str) -> bool {
+    pub(crate) fn plan_target(&self, requested: &str) -> bool {
         let root = self.root_key();
         let guard = self.plan_path.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().is_some_and(|plan| {

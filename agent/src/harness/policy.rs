@@ -23,9 +23,10 @@ use crate::auto_review::{ReviewInput, Reviewer, Verdict};
 use crate::harness::approval::{Approval, ApprovalAsk, ApprovalResponder};
 use crate::harness::guardrails::GuardrailState;
 use crate::permissions::{
-    PermissionAnswer, PermissionCheck, PermissionError, PermissionManager, ToolKey,
-    append_permission_rule, scope_for_call, validate_scoped_input,
+    BUILTIN_WRITE_ALLOW_TOOLS, PermissionAnswer, PermissionCheck, PermissionError,
+    PermissionManager, ToolKey, append_permission_rule, scope_for_call, validate_scoped_input,
 };
+use crate::tools::Workspace;
 
 use super::conversation::TurnSettings;
 use super::events::{CraftEvent, EventSink};
@@ -65,6 +66,7 @@ pub(crate) struct PolicyLayer {
     inputs: Option<PolicyLayerInputs>,
     settings: Arc<ArcSwap<TurnSettings>>,
     write_root: Option<PathBuf>,
+    workspace: Option<Workspace>,
     /// Calls answered without execution, for the guardrail layer's
     /// post-hook to skip.
     guardrails: Arc<GuardrailState>,
@@ -80,6 +82,7 @@ impl PolicyLayer {
         inputs: Option<PolicyLayerInputs>,
         settings: Arc<ArcSwap<TurnSettings>>,
         write_root: Option<PathBuf>,
+        workspace: Option<Workspace>,
         guardrails: Arc<GuardrailState>,
         sink: EventSink,
     ) -> Self {
@@ -87,6 +90,7 @@ impl PolicyLayer {
             inputs,
             settings,
             write_root,
+            workspace,
             guardrails,
             sink,
             plan: Mutex::new(crate::harness::AgentMode::default()),
@@ -194,12 +198,28 @@ impl PolicyLayer {
                     PermissionError::new(&tool.to_string(), &scopes).to_string(),
                 )))
             }
-            PermissionCheck::NeedsPrompt { low_risk, .. } => {
+            PermissionCheck::NeedsPrompt {
+                low_risk,
+                force_prompt,
+                ..
+            } => {
                 if let Err(error) = validate_scoped_input(name, &call.input) {
                     self.guardrails.mark_answered(&call.id);
                     return Ok(Some(ToolDecision::Deny {
                         reason: format!("Invalid arguments for `{name}`: {error}"),
                     }));
+                }
+                // The host allocated this plan file. Don't prompt for content
+                // updates to it, or grant access to the rest of its directory.
+                if !force_prompt
+                    && BUILTIN_WRITE_ALLOW_TOOLS.contains(&name)
+                    && name != "move"
+                    && !scopes.is_empty()
+                    && self.workspace.as_ref().is_some_and(|workspace| {
+                        scopes.iter().all(|scope| workspace.plan_target(scope))
+                    })
+                {
+                    return Ok(None);
                 }
                 let review = if inputs.permissions.is_auto_review()
                     && let Some(reviewer) = &inputs.reviewer
@@ -266,6 +286,9 @@ impl LayerImpl for PolicyLayer {
         message: &StoredMessage,
     ) -> Result<StoredMessage> {
         let mode = self.settings.load().mode.clone();
+        if let (Some(workspace), Some(plan)) = (&self.workspace, mode.plan_path()) {
+            workspace.set_plan_path(Some(plan.to_path_buf()));
+        }
         *self
             .plan
             .lock()
@@ -488,6 +511,112 @@ mod tests {
             &serde_json::json!({ "path": "src/main.rs" }),
         );
         assert_eq!(reads, None);
+    }
+
+    #[tokio::test]
+    async fn session_plan_content_updates_need_no_approval() {
+        for auto_review in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let state_dir =
+                crate::storage::StateDir::from_path(state.path().canonicalize().unwrap());
+            let plan = crate::storage::plans::new_plan_path(&state_dir).unwrap();
+            let permissions = manager(dir.path());
+            permissions.set_auto_review(auto_review);
+            let responder = Arc::new(AllowAll::default());
+            let reviews = Arc::new(AtomicUsize::new(0));
+            let turns = vec![
+                crate::testing::tool_turn(vec![(
+                    "draft".into(),
+                    "write".into(),
+                    serde_json::json!({"path": plan, "content": "# Draft\n"}),
+                )]),
+                crate::testing::tool_turn(vec![(
+                    "revise".into(),
+                    "edit".into(),
+                    serde_json::json!({"path": plan, "old_string": "Draft", "new_string": "Ready"}),
+                )]),
+                crate::testing::text_turn("Plan ready"),
+                crate::testing::tool_turn(vec![(
+                    "implement".into(),
+                    "edit".into(),
+                    serde_json::json!({"path": plan, "old_string": "Ready", "new_string": "Implemented"}),
+                )]),
+                crate::testing::text_turn("Done"),
+            ];
+            let (conversation, _stream) = conversation_over(
+                &dir,
+                Arc::clone(&permissions),
+                responder.clone(),
+                Some(scripted_reviewer(Verdict::Deny, Arc::clone(&reviews))),
+                turns,
+            )
+            .await;
+            conversation.update_settings(|settings| {
+                settings.mode = crate::harness::AgentMode::Plan(plan.clone())
+            });
+            let outcome = run_one_turn(&conversation).await;
+            assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
+            assert_eq!(std::fs::read_to_string(&plan).unwrap(), "# Ready\n");
+            conversation
+                .update_settings(|settings| settings.mode = crate::harness::AgentMode::Build);
+            let outcome = run_one_turn(&conversation).await;
+            assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
+            assert_eq!(std::fs::read_to_string(&plan).unwrap(), "# Implemented\n");
+            assert_eq!(responder.asks.load(Ordering::SeqCst), 0);
+            assert_eq!(reviews.load(Ordering::SeqCst), 0);
+            assert!(permissions.session_rules_snapshot().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_preapproval_does_not_override_a_deny_or_cover_other_plan_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let state_dir = crate::storage::StateDir::from_path(state.path().canonicalize().unwrap());
+        let plan = crate::storage::plans::new_plan_path(&state_dir).unwrap();
+        let sibling = plan.with_file_name("another-session.md");
+        let permissions = manager(dir.path());
+        permissions.add_session_rule(crate::permissions::PermissionRule {
+            tool: ToolKey::native("write"),
+            scope: Some(plan.display().to_string()),
+            effect: crate::permissions::Effect::Deny,
+        });
+        let responder = Arc::new(AllowAll::default());
+        let turns = vec![
+            crate::testing::tool_turn(vec![(
+                "denied".into(),
+                "write".into(),
+                serde_json::json!({"path": plan, "content": "# Blocked\n"}),
+            )]),
+            crate::testing::tool_turn(vec![(
+                "sibling".into(),
+                "write".into(),
+                serde_json::json!({"path": sibling, "content": "# Wrong plan\n"}),
+            )]),
+            crate::testing::text_turn("Done"),
+        ];
+        let (conversation, _stream) =
+            conversation_over(&dir, permissions, responder.clone(), None, turns).await;
+        conversation.update_settings(|settings| {
+            settings.mode = crate::harness::AgentMode::Plan(plan.clone())
+        });
+        let outcome = run_one_turn(&conversation).await;
+        assert!(matches!(outcome, crate::harness::TurnOutcome::Done { .. }));
+        let results = result_texts(&conversation).await;
+        assert!(
+            results[0]
+                .1
+                .starts_with(crate::permissions::PERMISSION_DENIED_PREFIX)
+        );
+        assert!(results[1].1.contains(crate::harness::PLAN_WRITE_RESTRICTED));
+        assert_eq!(
+            responder.asks.load(Ordering::SeqCst),
+            1,
+            "only the sibling asks"
+        );
+        assert!(!plan.exists());
+        assert!(!sibling.exists());
     }
 
     /// The scopes of an apply_patch ask cover every file the patch touches.
