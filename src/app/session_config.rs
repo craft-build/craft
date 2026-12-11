@@ -322,6 +322,7 @@ impl App {
         self.pending_elicitation = None;
         self.clear_elicitation();
         self.context_usage = None;
+        self.craft_extension = None;
         self.session_config_controls.clear();
         self.open_config_menu = None;
         let Some(project) = self.active_project.clone() else {

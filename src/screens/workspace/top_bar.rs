@@ -35,6 +35,7 @@ pub(super) fn top_bar(
         theme::TEXT_FAINT
     };
     let review_open = app.file_tree_visible && app.review_tab == ReviewTab::Comments;
+    let extension = app.craft_extension.clone();
 
     chrome::draggable(
         div()
@@ -145,6 +146,18 @@ pub(super) fn top_bar(
                             .child(div().text_color(rgb(status_color)).child("●"))
                             .child(app.connection_status.clone()),
                     )
+                    .when_some(extension, |d, extension| {
+                        d.child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .text_color(rgb(theme::TEXT_FAINT))
+                                .child(format!("craft v{}", extension.version)),
+                        )
+                    })
                     .child(div().w(px(1.)).h(px(16.)).bg(rgb(theme::DIVIDER)))
                     .child(
                         bar_button("toggle-checkpoints", "⟲", "Checkpoints", cx, |app, cx| {

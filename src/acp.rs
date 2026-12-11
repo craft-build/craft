@@ -16,11 +16,12 @@ use agent_client_protocol::v1::schema::{
     ElicitationFormCapabilities, Implementation, InitializeRequest, NewSessionRequest,
     PermissionOption, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, ResourceLink, SelectedPermissionOutcome, SessionConfigOption,
-    SessionConfigOptionValue, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    StopReason, TextContent,
+    SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
-use agent_client_protocol::{Agent, Client, Error};
+use agent_client_protocol::{Agent, Client, Error, JsonRpcRequest, JsonRpcResponse};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::async_runtime;
@@ -28,6 +29,8 @@ use crate::config::{AgentConfig, TransportConfig};
 
 const INTERACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(15);
+/// A peer that silently drops unknown methods must not stall the session.
+const EXTENSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct AnchoredComment {
@@ -68,6 +71,56 @@ pub fn compose_prompt(input: TurnInput) -> Vec<ContentBlock> {
         prompt.push(ContentBlock::Text(TextContent::new(grounded)));
     }
     prompt
+}
+
+// ------------------------------------------------------- `_craft/*` extension
+
+/// Wire version of the `_craft/*` extension, exchanged by
+/// `_craft/capabilities`. Mirrors the harness side in `agent/src/acp/extension.rs`.
+pub const CRAFT_EXTENSION_VERSION: u32 = 1;
+
+/// Surfaces the app knows how to render. A view appears only while the
+/// harness advertises its surface in the capabilities response.
+pub const CRAFT_CLIENT_SURFACES: &[&str] = &["tasks", "slash", "review"];
+
+/// The client advertises the extension version it speaks and the surfaces it
+/// can render; the harness answers with its own version and the surfaces it
+/// implements.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[serde(rename_all = "camelCase")]
+#[request(method = "_craft/capabilities", response = CraftCapabilitiesResponse)]
+pub struct CraftCapabilitiesRequest {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<String>,
+}
+
+impl CraftCapabilitiesRequest {
+    pub fn new(version: u32, surfaces: &[&str]) -> Self {
+        Self {
+            version,
+            surfaces: surfaces.iter().map(|surface| surface.to_string()).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct CraftCapabilitiesResponse {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<String>,
+}
+
+/// Result of a successful `_craft/capabilities` probe. Absence (`None`)
+/// means the agent does not implement the extension, and every extended
+/// view stays hidden.
+#[derive(Clone, Debug)]
+pub struct CraftExtension {
+    pub version: u32,
+    /// Gates the extended views; they land in plan phases 1–4.
+    #[allow(dead_code)]
+    pub surfaces: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -115,9 +168,19 @@ impl PendingElicitation {
 #[derive(Debug)]
 pub enum AcpEvent {
     Connecting,
-    Connected { agent_name: Option<String> },
-    Reconnecting { attempt: u32, reason: String },
-    SessionReady { session_id: String },
+    Connected {
+        agent_name: Option<String>,
+    },
+    /// Outcome of the `_craft/capabilities` probe; `None` when the agent
+    /// does not implement the craft extension. Re-probed on every (re)connect.
+    Extension(Option<CraftExtension>),
+    Reconnecting {
+        attempt: u32,
+        reason: String,
+    },
+    SessionReady {
+        session_id: String,
+    },
     ConfigOptions(Vec<SessionConfigOption>),
     TurnStarted,
     Update(SessionUpdate),
@@ -153,6 +216,35 @@ pub async fn validate_agent(config: AgentConfig) -> Result<(), String> {
             VALIDATION_TIMEOUT.as_secs()
         )),
     }
+}
+
+/// Probe the `_craft/*` extension. Any failure — the usual case for generic
+/// agents (method not found), a transport error, or a peer that never
+/// answers — degrades to absence.
+async fn probe_craft_extension(connection: &ConnectionTo<Agent>) -> Option<CraftExtension> {
+    probe_craft_extension_with_timeout(connection, EXTENSION_PROBE_TIMEOUT).await
+}
+
+async fn probe_craft_extension_with_timeout(
+    connection: &ConnectionTo<Agent>,
+    timeout: Duration,
+) -> Option<CraftExtension> {
+    tokio::time::timeout(
+        timeout,
+        connection
+            .send_request(CraftCapabilitiesRequest::new(
+                CRAFT_EXTENSION_VERSION,
+                CRAFT_CLIENT_SURFACES,
+            ))
+            .block_task(),
+    )
+    .await
+    .ok()?
+    .ok()
+    .map(|response| CraftExtension {
+        version: response.version,
+        surfaces: response.surfaces,
+    })
 }
 
 enum AcpCommand {
@@ -379,8 +471,36 @@ async fn run_connection(
             let _ = events.send(AcpEvent::SessionReady {
                 session_id: session_id.to_string(),
             });
+            run_session(connection, session_id, commands, events).await
+        })
+        .await
+}
 
-            while let Some(command) = commands.lock().await.recv().await {
+/// Serves one live session until `commands` closes, then closes it on the
+/// agent. The extension probe overlaps the command loop: a peer that never
+/// answers must not hold queued commands for the whole probe timeout.
+async fn run_session(
+    connection: ConnectionTo<Agent>,
+    session_id: SessionId,
+    commands: Arc<Mutex<mpsc::UnboundedReceiver<AcpCommand>>>,
+    events: mpsc::UnboundedSender<AcpEvent>,
+) -> Result<(), Error> {
+    let mut probe = Some(Box::pin(probe_craft_extension(&connection)));
+    loop {
+        tokio::select! {
+            extension = async {
+                match &mut probe {
+                    Some(probe) => probe.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                probe = None;
+                let _ = events.send(AcpEvent::Extension(extension));
+            },
+            command = async { commands.lock().await.recv().await } => {
+                let Some(command) = command else {
+                    break;
+                };
                 match command {
                     AcpCommand::Prompt(prompt) => {
                         let _ = events.send(AcpEvent::TurnStarted);
@@ -431,18 +551,234 @@ async fn run_connection(
                     }
                 }
             }
-            connection
-                .send_request(CloseSessionRequest::new(session_id))
-                .block_task()
-                .await?;
-            Ok(())
-        })
-        .await
+        }
+    }
+    // Abandon an unanswered probe before closing the session.
+    drop(probe);
+    connection
+        .send_request(CloseSessionRequest::new(session_id))
+        .block_task()
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::v1::schema::{CloseSessionResponse, PromptResponse};
+    use agent_client_protocol::{Channel, on_receive_request};
+
+    async fn mock_capabilities(
+        _request: CraftCapabilitiesRequest,
+        responder: Responder<CraftCapabilitiesResponse>,
+        _connection: ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        responder.respond(CraftCapabilitiesResponse {
+            version: CRAFT_EXTENSION_VERSION,
+            surfaces: vec!["tasks".to_string()],
+        })
+    }
+
+    /// Accepts the probe but never answers it.
+    async fn silent_capabilities(
+        _request: CraftCapabilitiesRequest,
+        _responder: Responder<CraftCapabilitiesResponse>,
+        _connection: ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        std::future::pending().await
+    }
+
+    async fn finish_turn(
+        _request: PromptRequest,
+        responder: Responder<PromptResponse>,
+        _connection: ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        responder.respond(PromptResponse::new(StopReason::EndTurn))
+    }
+
+    async fn close_session(
+        _request: CloseSessionRequest,
+        responder: Responder<CloseSessionResponse>,
+        _connection: ConnectionTo<Client>,
+    ) -> Result<(), Error> {
+        responder.respond(CloseSessionResponse::new())
+    }
+
+    #[test]
+    fn extension_probe_reports_a_craft_agent() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let extension = runtime.block_on(async {
+            let (agent_channel, client_channel) = Channel::duplex();
+            let agent = tokio::spawn(
+                Agent
+                    .v1()
+                    .name("mock-craft-agent")
+                    .on_receive_request(mock_capabilities, on_receive_request!())
+                    .connect_to(agent_channel),
+            );
+            let probed = Client
+                .v1()
+                .connect_with(client_channel, async |connection| {
+                    Ok::<Option<CraftExtension>, Error>(probe_craft_extension(&connection).await)
+                })
+                .await;
+            agent.await.unwrap().unwrap();
+            probed.unwrap()
+        });
+
+        let extension = extension.expect("the mock agent answers the probe");
+        assert_eq!(extension.version, CRAFT_EXTENSION_VERSION);
+        assert_eq!(extension.surfaces, vec!["tasks".to_string()]);
+    }
+
+    #[test]
+    fn extension_probe_degrades_gracefully_for_generic_agents() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let extension = runtime.block_on(async {
+            // A generic agent registers no `_craft/*` handlers at all.
+            let (agent_channel, client_channel) = Channel::duplex();
+            let agent = tokio::spawn(Agent.v1().name("generic-agent").connect_to(agent_channel));
+            let probed = Client
+                .v1()
+                .connect_with(client_channel, async |connection| {
+                    Ok::<Option<CraftExtension>, Error>(probe_craft_extension(&connection).await)
+                })
+                .await;
+            agent.await.unwrap().unwrap();
+            probed.unwrap()
+        });
+
+        assert!(extension.is_none());
+    }
+
+    #[test]
+    fn extension_probe_gives_up_on_a_silent_agent() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let extension = runtime.block_on(async {
+            let (agent_channel, client_channel) = Channel::duplex();
+            let agent = tokio::spawn(
+                Agent
+                    .v1()
+                    .name("silent-agent")
+                    .on_receive_request(silent_capabilities, on_receive_request!())
+                    .connect_to(agent_channel),
+            );
+            let probed = Client
+                .v1()
+                .connect_with(client_channel, async |connection| {
+                    // A watchdog turns a dropped deadline into a failure, not a hang.
+                    let probe = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        probe_craft_extension_with_timeout(&connection, Duration::from_millis(50)),
+                    )
+                    .await;
+                    Ok::<Option<CraftExtension>, Error>(
+                        probe.expect("the probe must honour its deadline"),
+                    )
+                })
+                .await;
+            // The unanswered handler keeps the agent future from draining.
+            agent.abort();
+            probed.unwrap()
+        });
+
+        assert!(extension.is_none(), "a silent agent must read as absence");
+    }
+
+    #[test]
+    fn commands_drain_while_the_extension_probe_is_pending() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (events, mut received) = mpsc::unbounded_channel();
+            let (send_command, command_rx) = mpsc::unbounded_channel();
+            let probe_started = Arc::new(tokio::sync::Notify::new());
+            let (agent_channel, client_channel) = Channel::duplex();
+            let agent = tokio::spawn(
+                Agent
+                    .v1()
+                    .name("stalled-craft-agent")
+                    .on_receive_request(
+                        {
+                            let probe_started = Arc::clone(&probe_started);
+                            async move |_request: CraftCapabilitiesRequest,
+                                        responder: Responder<CraftCapabilitiesResponse>,
+                                        _connection: ConnectionTo<Client>| {
+                                probe_started.notify_one();
+                                // Handlers run on the agent's event loop, so a
+                                // stuck handler offloads and keeps the responder.
+                                tokio::spawn(async move {
+                                    std::future::pending::<()>().await;
+                                    drop(responder);
+                                });
+                                Ok(())
+                            }
+                        },
+                        on_receive_request!(),
+                    )
+                    .on_receive_request(finish_turn, on_receive_request!())
+                    .on_receive_request(close_session, on_receive_request!())
+                    .connect_to(agent_channel),
+            );
+            let session = tokio::spawn(async move {
+                Client
+                    .v1()
+                    .connect_with(client_channel, async |connection| {
+                        run_session(
+                            connection,
+                            SessionId::new("probe-race".to_string()),
+                            Arc::new(Mutex::new(command_rx)),
+                            events,
+                        )
+                        .await
+                    })
+                    .await
+            });
+
+            // The probe is in flight and will never be answered.
+            probe_started.notified().await;
+            send_command.send(AcpCommand::Prompt(Vec::new())).unwrap();
+            let turn = async {
+                while let Some(event) = received.recv().await {
+                    if matches!(event, AcpEvent::TurnFinished) {
+                        return;
+                    }
+                    assert!(
+                        matches!(event, AcpEvent::TurnStarted),
+                        "unexpected event: {event:?}"
+                    );
+                }
+                panic!("the event stream closed before the turn finished");
+            };
+            // A whole turn fits in half the probe timeout only if the prompt
+            // is served while the probe is still pending.
+            tokio::time::timeout(EXTENSION_PROBE_TIMEOUT / 2, turn)
+                .await
+                .expect("a prompt waited behind the extension probe");
+
+            // Closing the command channel ends the loop and closes the session
+            // without waiting for the abandoned probe.
+            drop(send_command);
+            tokio::time::timeout(EXTENSION_PROBE_TIMEOUT / 2, session)
+                .await
+                .expect("closing the session waited for the abandoned probe")
+                .unwrap()
+                .unwrap();
+            // The unanswered probe keeps the agent future from draining.
+            agent.abort();
+        });
+    }
 
     #[test]
     fn comments_remain_distinct_from_user_message() {

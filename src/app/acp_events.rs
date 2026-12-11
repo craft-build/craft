@@ -55,6 +55,7 @@ impl App {
                     .map(|name| format!("Connected · {name}"))
                     .unwrap_or_else(|| "Connected".into());
             }
+            AcpEvent::Extension(extension) => self.craft_extension = extension,
             AcpEvent::Reconnecting { attempt, reason } => {
                 self.thinking = false;
                 self.connection_status = format!("Reconnecting ({attempt}) · {reason}");
@@ -124,10 +125,17 @@ impl App {
                 self.clear_elicitation();
                 self.persist_state();
             }
-            AcpEvent::Error(error) | AcpEvent::Disconnected(error) => {
+            AcpEvent::Error(error) => {
                 self.thinking = false;
                 self.connection_status = error.clone();
                 self.toast = Some(error);
+            }
+            AcpEvent::Disconnected(error) => {
+                self.thinking = false;
+                self.connection_status = error.clone();
+                self.toast = Some(error);
+                // The extension probe belonged to the closed connection.
+                self.craft_extension = None;
             }
         }
         cx.notify();

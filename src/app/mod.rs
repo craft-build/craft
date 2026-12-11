@@ -24,7 +24,9 @@ use std::path::PathBuf;
 use gpui::prelude::*;
 use gpui::{Context, Entity, PathPromptOptions, ScrollHandle, Window, div, px, rgb};
 
-use crate::acp::{AcpClient, AnchoredComment, PendingElicitation, PendingPermission, TurnInput};
+use crate::acp::{
+    AcpClient, AnchoredComment, CraftExtension, PendingElicitation, PendingPermission, TurnInput,
+};
 use crate::async_runtime;
 use crate::checkpoint::{Checkpoint, CheckpointManager};
 use crate::config::{AgentConfig, AgentProfile, AgentRegistry, ConfigStore, TransportConfig};
@@ -77,6 +79,9 @@ pub struct App {
     pub connection_status: String,
     pub context_usage: Option<u8>,
     pub acp_client: Option<AcpClient>,
+    /// Cached `_craft/capabilities` probe for the live connection; `None`
+    /// hides every extended view.
+    pub craft_extension: Option<CraftExtension>,
     /// Identifies the ACP event stream that belongs to the current session.
     /// Dropping a client closes it asynchronously, so older streams can still
     /// have queued events after the user switches sessions.
@@ -200,6 +205,7 @@ impl App {
             connection_status: "Not configured".into(),
             context_usage: None,
             acp_client: None,
+            craft_extension: None,
             connection_generation: 0,
             config_cache: None,
             agent_config: None,

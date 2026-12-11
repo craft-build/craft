@@ -17,6 +17,7 @@
 //! prompts. `mcp_servers` on new/load is ignored.
 
 mod elicitation;
+mod extension;
 mod permissions;
 #[cfg(test)]
 mod tests;
@@ -940,6 +941,15 @@ pub async fn serve(config: Config) -> std::result::Result<(), Error> {
             },
             on_receive_notification!(),
         )
+        // The `_craft/*` extension rides the same connection; non-craft
+        // clients never send these methods.
+        .on_receive_request(extension::capabilities, on_receive_request!())
+        .on_receive_request(extension::tasks_list, on_receive_request!())
+        .on_receive_request(extension::slash_list, on_receive_request!())
+        .on_receive_request(extension::slash_run, on_receive_request!())
+        .on_receive_request(extension::review_start, on_receive_request!())
+        .on_receive_request(extension::review_comment, on_receive_request!())
+        .on_receive_request(extension::review_subscribe, on_receive_request!())
         .connect_to(Stdio::new())
         .await
 }
