@@ -14,7 +14,7 @@ aho-corasick = "1"
 animist = { version = "0.10", features = ["bedrock"] }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 arc-swap = "1"
-argosy = "0.9"
+argosy = "0.10"
 async-trait = "0.1"
 barkml = "0.10"
 base64 = "0.23"
@@ -40,7 +40,7 @@ nucleo-matcher = "0.3"
 regex = "1"
 reqwest = "0.13"
 rmcp = {
-  version = "3.12",
+  version = "3.13",
   default-features = false,
   features = [
     "auth",
@@ -53,7 +53,7 @@ rmcp = {
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = { package = "yaml_serde", version = "0.10" }
+yaml_serde = "0.10"
 sha2 = "0.11"
 superlighttui = { version = "0.26", features = ["async", "image"] }
 similar = { version = "3", features = ["inline", "unicode"] }

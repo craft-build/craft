@@ -39,6 +39,7 @@ pub const RESEARCH_TOOLS: &[&str] = &[
     "search_rules",
     "ask",
     "read_document",
+    "get_outline",
     "read_memory",
     "list_skills",
     "outline",
@@ -91,6 +92,7 @@ pub const REVIEWER_TOOLS: &[&str] = &[
     "search_rules",
     "ask",
     "read_document",
+    "get_outline",
     "read_memory",
     "list_skills",
     "skill",
@@ -1242,6 +1244,7 @@ mod tests {
         // Structural reachability tools joined the budget; writers never do.
         for reachable in [
             "ask",
+            "get_outline",
             "outline",
             "zoom",
             "callgraph",
@@ -1258,6 +1261,8 @@ mod tests {
             "bash",
             "edit",
             "write",
+            "edit_memory",
+            "write_memory",
             "apply_patch",
             "astgrep",
             "conflicts",

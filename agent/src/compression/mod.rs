@@ -175,11 +175,14 @@ pub fn compress(text: &str, content_type: ContentType, config: &CompressionConfi
 ///   and the diff compressor would truncate it; the outline/zoom/inspect/
 ///   callgraph/repomap/astgrep/conflicts reports carry `N: ` numbering that
 ///   trips the code detector.
+/// - `get_outline`: the heading list the model chose instead of the body;
+///   compressing it would drop headings it asked to see.
 const VERBATIM_TOOLS: &[&str] = &[
     "read",
     "grep",
     "retrieve",
     "review_diff",
+    "get_outline",
     "outline",
     "zoom",
     "inspect",
@@ -337,6 +340,7 @@ mod tests {
         // The reviewer's evidence must arrive whole: the patch under review
         // and the structural reports.
         assert!(!should_compress_tool("review_diff"));
+        assert!(!should_compress_tool("get_outline"));
         assert!(!should_compress_tool("outline"));
         assert!(!should_compress_tool("zoom"));
         assert!(!should_compress_tool("inspect"));

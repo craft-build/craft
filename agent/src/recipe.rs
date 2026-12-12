@@ -54,7 +54,7 @@ pub struct Recipe {
 #[derive(Debug)]
 pub enum RecipeError {
     Io(std::io::Error),
-    Yaml(serde_yaml::Error),
+    Yaml(yaml_serde::Error),
     Json(serde_json::Error),
     Template(String),
     MissingRequired(String),
@@ -84,8 +84,8 @@ impl From<std::io::Error> for RecipeError {
     }
 }
 
-impl From<serde_yaml::Error> for RecipeError {
-    fn from(e: serde_yaml::Error) -> Self {
+impl From<yaml_serde::Error> for RecipeError {
+    fn from(e: yaml_serde::Error) -> Self {
         RecipeError::Yaml(e)
     }
 }
@@ -101,7 +101,7 @@ pub fn load(path: &Path) -> Result<Recipe, RecipeError> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     match ext {
         "json" => Ok(serde_json::from_str(&content)?),
-        _ => Ok(serde_yaml::from_str(&content)?),
+        _ => Ok(yaml_serde::from_str(&content)?),
     }
 }
 

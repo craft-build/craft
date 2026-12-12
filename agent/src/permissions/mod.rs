@@ -100,6 +100,8 @@ pub const ARGOSY_ALLOW_TOOLS: &[&str] = &[
     "search_rules",
     "read_memory",
     "read_document",
+    "get_outline",
+    "edit_memory",
     "write_memory",
     "delete_memory",
     "write_rule",

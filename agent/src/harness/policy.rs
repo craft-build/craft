@@ -888,6 +888,8 @@ mod tests {
                 serde_json::json!({"description": "research", "prompt": "go look"}),
             ),
             ("search", serde_json::json!({"q": "seam"})),
+            ("get_outline", serde_json::json!({"path": "memory/x"})),
+            ("edit_memory", serde_json::json!({"path": "memory/x"})),
             ("repomap", serde_json::json!({})),
         ] {
             let (conversation, _stream) = conversation_over(

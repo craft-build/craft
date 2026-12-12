@@ -1,6 +1,6 @@
 [package]
 name = "craft"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 edition = "2024"
 license = "MIT"
 
@@ -67,7 +67,7 @@ rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_yaml.workspace = true
+yaml_serde.workspace = true
 sha2.workspace = true
 similar.workspace = true
 snafu.workspace = true

@@ -12,16 +12,14 @@
 //! extern crate in path resolution.
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 
-/// The concrete store behind the service: animist-backed embeddings
-/// (lazy: the model loads on first embed) + SQLite.
-pub type Store = argosy::mcp::McpState<
-    argosy::index::animist::LazyAnimistProvider,
-    argosy::index::sqlite::SqliteVecStore,
->;
+/// The concrete store behind the service: one cached project session per
+/// root, each indexing the argosy store's project engine with
+/// animist-backed embeddings (lazy: the model loads on first embed).
+pub type Store = argosy::mcp::McpState<argosy::index::animist::LazyAnimistProvider>;
 
 /// Argosy tool names as craft registers them (crate wire names remapped by
 /// `native_name`), in `tool_definitions()` order. Pinned by a test against
@@ -34,6 +32,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "search_rules",
     "read_memory",
     "read_document",
+    "get_outline",
+    "edit_memory",
     "write_memory",
     "delete_memory",
     "write_rule",
@@ -63,6 +63,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "search_rules",
     "read_memory",
     "read_document",
+    "get_outline",
     "ask",
     "outline",
     "zoom",
@@ -145,7 +146,7 @@ pub fn skill_bodies(cwd: &Path) -> Vec<(String, String)> {
 /// (Jev-compatible endpoint or in-process tract model) when
 /// `decision.enabled` is set.
 pub struct ArgosyService {
-    store: std::sync::Mutex<Option<Store>>,
+    store: Arc<Mutex<Option<Store>>>,
     decision: Arc<dyn argosy::decision::DecisionProvider>,
     decision_note: Option<String>,
     code: Arc<argosy::codetools::CodeTools>,
@@ -170,58 +171,76 @@ fn decision_provider(
     }
 }
 
+/// Opens the knowledge half over `state_root`, mirroring argosy's
+/// `cmd_mcp`: the embedding spec must resolve up front; projects then
+/// open lazily through a session factory, each bringing over whatever an
+/// earlier argosy left in the old layout and opening on a current index.
 fn build_store(
     config: &argosy::config::Config,
     decision: Arc<dyn argosy::decision::DecisionProvider>,
+    state_root: &Path,
 ) -> Result<Store, String> {
     let default_k = config.index.mcp_default_k;
-    let db_name = config.index_db_name().to_string();
-    let chunk_config = config.chunk_config();
+    let chunk = config.chunk_config();
     let trust = config.trust_policy();
     let spec = argosy::index::animist::ProviderSpec::from_config(config, config.embed_cache_dir())
         .map_err(|err| format!("{err:#}"))?;
+    let state_root = state_root.to_path_buf();
+    let catalog_root = state_root.clone();
     // Projects open lazily by canonical root and stay cached for the
-    // process lifetime; a failed reconcile degrades retrieval without
-    // failing the open (mutating tools re-attempt it on every write).
-    let factory: argosy::mcp::SessionFactory<
-        argosy::index::animist::LazyAnimistProvider,
-        argosy::index::sqlite::SqliteVecStore,
-    > = Arc::new(move |root| {
-        let context = argosy::context::ProjectContext::open_project(root)?;
-        let store = argosy::index::sqlite::SqliteVecStore::open(
-            argosy::pull::project_argosy_dir(root)?.join(&db_name),
-        )?;
-        let provider = argosy::index::animist::LazyAnimistProvider::new(spec.clone());
-        let mut index = argosy::index::Index::new(provider, store).with_chunk_config(chunk_config);
-        if let Err(err) = index.reconcile(&context) {
-            tracing::warn!(
-                root = %root.display(),
-                error = %err,
-                "argosy index reconcile failed; serving degraded"
-            );
-        }
-        Ok(argosy::mcp::ProjectSession::new(context, index)
-            .with_default_k(default_k)
-            .with_trust_policy(trust.clone()))
-    });
+    // process lifetime.
+    let factory: argosy::mcp::SessionFactory<argosy::index::animist::LazyAnimistProvider> =
+        Arc::new(move |root| {
+            let project = argosy::store::Project::open_at(&state_root, root)?;
+            for note in project.migration().notes() {
+                tracing::info!(root = %root.display(), note = %note, "argosy store migration");
+            }
+            let mut engine = argosy::store::ProjectEngine::open(
+                project.store(),
+                project.slug(),
+                argosy::index::animist::LazyAnimistProvider::new(spec.clone()),
+                argosy::store::EngineSettings {
+                    chunk,
+                    namespaces: None,
+                },
+            )?;
+            // The session opens on a current index. A build that fails
+            // must not fail the open: the segments on disk still serve,
+            // and every write tries again.
+            if let Err(err) = engine.ensure_indexed(|_| {}) {
+                tracing::warn!(
+                    root = %root.display(),
+                    error = %err,
+                    "argosy index build failed; serving the segments on disk"
+                );
+            }
+            Ok(argosy::mcp::ProjectSession::new(engine)?
+                .with_default_k(default_k)
+                .with_trust_policy(trust.clone()))
+        });
     Ok(Store::new(factory)
         .with_session_limits(config.session.project_ttl(), config.session.project_max)
+        .with_catalog_state_root(catalog_root)
         .with_decision(decision))
 }
 
 /// The code-tools half of the service, grounded like `argosy mcp`:
 /// `start_review` runs the deterministic pattern pre-pass over the
-/// project's styleguide rules and `report_finding` validates rule URIs.
-/// Grounding opens the project context directly, so it stays available
-/// when the index store failed to initialize.
+/// project's styleguide rules and `report_finding` validates rule URIs,
+/// both through the shared session cache, so a review sees the bundles
+/// the knowledge tools do. Lock order is reviews → knowledge sessions
+/// (the knowledge path never takes the reviews lock), so the two dispatch
+/// paths cannot deadlock.
 fn build_code_tools(
     config: &argosy::config::Config,
     decision: Arc<dyn argosy::decision::DecisionProvider>,
+    store: Arc<Mutex<Option<Store>>>,
+    init_error: Option<String>,
 ) -> Arc<argosy::codetools::CodeTools> {
-    let trust = config.trust_policy();
     let grounding: argosy::codetools::review::ReviewGrounding = Arc::new(move |root| {
-        let context = argosy::context::ProjectContext::open_project(root)?;
-        argosy::codetools::review::ReviewRuleSet::from_context(&context, &trust)
+        with_store(&store, init_error.as_deref(), |store| {
+            store.session(root)?.review_rules()
+        })
     });
     Arc::new(
         argosy::codetools::CodeTools::default()
@@ -229,6 +248,27 @@ fn build_code_tools(
             .with_review_limits(config.session.review_ttl(), config.session.review_max)
             .with_review_grounding(grounding),
     )
+}
+
+/// Runs `op` on the open store, or fails naming why the service could
+/// not initialize.
+fn with_store<T>(
+    store: &Mutex<Option<Store>>,
+    init_error: Option<&str>,
+    op: impl FnOnce(&mut Store) -> argosy::Result<T>,
+) -> argosy::Result<T> {
+    let mut guard = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(store) = guard.as_mut() else {
+        return Err(argosy::Error::Validation {
+            reason: format!(
+                "the argosy service failed to initialize{}",
+                init_error.map(|e| format!(": {e}")).unwrap_or_default()
+            ),
+        });
+    };
+    op(store)
 }
 
 impl ArgosyService {
@@ -241,40 +281,40 @@ impl ArgosyService {
                 None,
             ),
         };
-        match config {
-            Ok(config) => {
-                let code = build_code_tools(&config, decision.clone());
-                match build_store(&config, decision.clone()) {
-                    Ok(store) => Self {
-                        store: std::sync::Mutex::new(Some(store)),
-                        decision,
-                        decision_note,
-                        code,
-                        init_error: None,
-                    },
-                    Err(err) => {
-                        tracing::warn!(error = %err, "argosy service failed to initialize");
-                        Self {
-                            store: std::sync::Mutex::new(None),
-                            decision,
-                            decision_note,
-                            code,
-                            init_error: Some(err),
-                        }
-                    }
-                }
+        let store = Arc::new(Mutex::new(None));
+        let state_root = argosy::pull::state_dir().map_err(|err| format!("{err:#}"));
+        let opened = match (&config, state_root) {
+            (Ok(config), Ok(state_root)) => build_store(config, decision.clone(), &state_root),
+            (Err(err), _) => Err(format!("argosy config: {err:#}")),
+            (_, Err(err)) => Err(err),
+        };
+        let init_error = match opened {
+            Ok(built) => {
+                *store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(built);
+                None
             }
             Err(err) => {
-                let err = format!("argosy config: {err:#}");
                 tracing::warn!(error = %err, "argosy service failed to initialize");
-                Self {
-                    store: std::sync::Mutex::new(None),
-                    decision,
-                    decision_note,
-                    code: Arc::new(argosy::codetools::CodeTools::default()),
-                    init_error: Some(err),
-                }
+                Some(err)
             }
+        };
+        let code = match &config {
+            Ok(config) => build_code_tools(
+                config,
+                decision.clone(),
+                Arc::clone(&store),
+                init_error.clone(),
+            ),
+            Err(_) => Arc::new(argosy::codetools::CodeTools::default()),
+        };
+        Self {
+            store,
+            decision,
+            decision_note,
+            code,
+            init_error,
         }
     }
 
@@ -323,7 +363,7 @@ impl ArgosyService {
     /// the read tool pins them to its workspace root rather than the
     /// process working directory.
     pub fn read_resource(&self, root: &Path, uri: &str) -> std::result::Result<String, String> {
-        self.with_store(|store| {
+        with_store(&self.store, self.init_error.as_deref(), |store| {
             if uri == argosy::mcp::CATALOG_URI {
                 // The catalog is global: it needs no project session.
                 store.read_resource(uri)
@@ -344,9 +384,10 @@ impl ArgosyService {
             ($method:ident, $ty:ty) => {{
                 let params: $ty = serde_json::from_value(args)
                     .map_err(|e| format!("invalid arguments for `{tool}`: {e}"))?;
-                let out = self
-                    .with_store(|store| store.$method(params))
-                    .map_err(|e| format!("{e:#}"))?;
+                let out = with_store(&self.store, self.init_error.as_deref(), |store| {
+                    store.$method(params)
+                })
+                .map_err(|e| format!("{e:#}"))?;
                 serde_json::to_value(out).map_err(|e| format!("serialize report: {e}"))
             }};
         }
@@ -366,12 +407,14 @@ impl ArgosyService {
             "skill" => call!(skill, m::GetSkillParams),
             "read_memory" => call!(read_memory, m::ReadPathParams),
             "read_document" => call!(read, m::ReadParams),
+            "get_outline" => call!(outline, m::OutlineParams),
+            "edit_memory" => call!(edit_memory, m::EditParams),
             "write_memory" => call!(write_memory, m::WriteParams),
-            "delete_memory" => call!(delete_memory, m::ReadPathParams),
+            "delete_memory" => call!(delete_memory, m::DeleteParams),
             "write_rule" => call!(write_rule, m::WriteParams),
-            "delete_rule" => call!(delete_rule, m::ReadPathParams),
+            "delete_rule" => call!(delete_rule, m::DeleteParams),
             "write_document" => call!(write_document, m::WriteParams),
-            "delete_document" => call!(delete_document, m::ReadPathParams),
+            "delete_document" => call!(delete_document, m::DeleteParams),
             "promote" => call!(promote, m::PromoteParams),
             "outline" => call_code!(
                 argosy::codetools::outline::run,
@@ -419,25 +462,6 @@ impl ArgosyService {
             ),
             other => Err(format!("unknown argosy tool: {other}")),
         }
-    }
-
-    fn with_store<T>(&self, op: impl FnOnce(&mut Store) -> argosy::Result<T>) -> argosy::Result<T> {
-        let mut guard = self
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(store) = guard.as_mut() else {
-            return Err(argosy::Error::Validation {
-                reason: format!(
-                    "the argosy service failed to initialize{}",
-                    self.init_error
-                        .as_ref()
-                        .map(|e| format!(": {e}"))
-                        .unwrap_or_default()
-                ),
-            });
-        };
-        op(store)
     }
 }
 
@@ -569,9 +593,10 @@ fn report_str<'a>(report: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 /// `search`-shaped reports (`SearchReport.hits`): one URI row per hit with
 /// score and description, indented facets. Rule hits also carry the
 /// `priority` word and the `## Good`/`## Bad` sections; every hit carries
-/// its provenance (`argosy`/`kind`/`trust`) and the matched `passage` —
-/// imported passages arrive `<untrusted-content …>`-wrapped upstream and
-/// are passed through verbatim.
+/// its provenance (`argosy`/`kind`/`trust`), the body `lines` it covers
+/// and its `handle` (both widen into a `read_document`), and the matched
+/// `passage` — imported passages arrive `<untrusted-content …>`-wrapped
+/// upstream and are passed through verbatim.
 fn render_hits(report: &serde_json::Value) -> Option<String> {
     let hits = report.get("hits")?.as_array()?;
     if hits.is_empty() {
@@ -606,6 +631,19 @@ fn render_hits(report: &serde_json::Value) -> Option<String> {
         if let Some(priority) = report_str(hit, "priority") {
             row.push(format!("  priority: {priority}"));
         }
+        let lines = (
+            hit.get("start_line").and_then(serde_json::Value::as_u64),
+            hit.get("end_line").and_then(serde_json::Value::as_u64),
+        );
+        if let (Some(start), Some(end)) = lines {
+            match report_str(hit, "heading_path").filter(|heading| !heading.is_empty()) {
+                Some(heading) => row.push(format!("  lines {start}-{end} under {heading}")),
+                None => row.push(format!("  lines {start}-{end}")),
+            }
+        }
+        if let Some(handle) = report_str(hit, "handle") {
+            row.push(format!("  handle: {handle}"));
+        }
         if let Some(passage) = report_str(hit, "passage") {
             row.push(format!("  passage: {passage}"));
         }
@@ -622,8 +660,8 @@ fn render_hits(report: &serde_json::Value) -> Option<String> {
 /// Render an argosy tool report (`ArgosyService::execute` output) as
 /// human-readable text instead of pretty-printed JSON: reports whose point
 /// is one embedded text block (`content`/`text`/`drafted`) surface it
-/// directly, structured reports (search, skills, writes, review) render
-/// as compact rows. Unknown shapes fall back to pretty JSON.
+/// directly, structured reports (search, skills, outlines, writes, review)
+/// render as compact rows. Unknown shapes fall back to pretty JSON.
 pub fn render_report_text(tool: &str, report: &serde_json::Value) -> String {
     let text = || report_str(report, "text").map(str::to_string);
     let fallback = || {
@@ -645,10 +683,59 @@ pub fn render_report_text(tool: &str, report: &serde_json::Value) -> String {
             }
             out
         }
-        // Content reads: the raw markdown is the whole result.
-        "skill" | "read_memory" | "read_document" => report_str(report, "content")
+        // Content reads: the raw markdown is the whole result; a partial
+        // read names the body lines it covers.
+        "skill" | "read_memory" => report_str(report, "content")
             .map(str::to_string)
             .unwrap_or_else(fallback),
+        "read_document" => {
+            let Some(content) = report_str(report, "content") else {
+                return fallback();
+            };
+            match report.get("lines") {
+                Some(lines) => format!("[lines {}-{}]\n{content}", lines["start"], lines["end"]),
+                None => content.to_string(),
+            }
+        }
+        "get_outline" => {
+            let Some(sections) = report.get("sections").and_then(serde_json::Value::as_array)
+            else {
+                return fallback();
+            };
+            let mut out = format!(
+                "{} — {} lines, {} bytes",
+                report_str(report, "uri").unwrap_or("<missing uri>"),
+                report
+                    .get("lines")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                report
+                    .get("bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            );
+            for section in sections {
+                out.push_str(&format!(
+                    "\n{}: lines {}-{} ({} bytes)",
+                    report_str(section, "heading_path")
+                        .filter(|heading| !heading.is_empty())
+                        .unwrap_or("(before the first heading)"),
+                    section
+                        .get("start_line")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    section
+                        .get("end_line")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    section
+                        .get("bytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                ));
+            }
+            out
+        }
         "promote" => {
             let Some(drafted) = report_str(report, "drafted") else {
                 return fallback();
@@ -716,8 +803,8 @@ pub fn render_report_text(tool: &str, report: &serde_json::Value) -> String {
             rows.join("\n")
         }
         // Mutating reports (`WriteReport`): the machine summary is one row.
-        "write_memory" | "write_rule" | "write_document" | "delete_memory" | "delete_rule"
-        | "delete_document" => {
+        "write_memory" | "edit_memory" | "write_rule" | "write_document" | "delete_memory"
+        | "delete_rule" | "delete_document" => {
             let action = report_str(report, "action").unwrap_or("written");
             let uri = report_str(report, "uri").unwrap_or("<missing uri>");
             let mut out = match report.get("bytes").and_then(serde_json::Value::as_u64) {
@@ -1099,14 +1186,43 @@ mod tests {
         repo
     }
 
+    /// The service as `new` builds it, over `state_root` instead of the
+    /// user's state directory, so a test never touches `~/.local/state`.
+    fn service_over(state_root: &Path) -> ArgosyService {
+        let config = argosy::config::Config::default();
+        let decision: Arc<dyn argosy::decision::DecisionProvider> =
+            Arc::new(argosy::decision::Disabled);
+        let store = Arc::new(Mutex::new(Some(
+            build_store(&config, Arc::clone(&decision), state_root)
+                .expect("the default config opens the store"),
+        )));
+        let code = build_code_tools(&config, Arc::clone(&decision), Arc::clone(&store), None);
+        ArgosyService {
+            store,
+            decision,
+            decision_note: None,
+            code,
+            init_error: None,
+        }
+    }
+
+    fn start_review(code: &argosy::codetools::CodeTools, repo: &Path) -> serde_json::Value {
+        let params = serde_json::from_value(json!({ "cwd": repo })).unwrap();
+        let outcome = argosy::codetools::review::start_review(code, params)
+            .expect("start_review opens the review");
+        serde_json::to_value(outcome).unwrap()
+    }
+
     /// `start_review` must run grounded: the report carries a pre-pass
     /// outcome even when the project has no argosy (unavailable), because
     /// without grounding the field is absent and the deterministic
-    /// pattern findings never exist.
+    /// pattern findings never exist. The grounding reads the project
+    /// through the shared store, which is where the reason comes from.
     #[test]
     fn start_review_runs_the_pattern_prepass() {
+        let state_root = tempfile::TempDir::new().unwrap();
         let repo = git_repo_with_change();
-        let report = ArgosyService::global()
+        let report = service_over(state_root.path())
             .execute("start_review", json!({ "cwd": repo.path() }))
             .expect("start_review opens the review");
         let prepass = report.get("prepass").expect("grounding is wired");
@@ -1115,7 +1231,150 @@ mod tests {
             Some(&json!("unavailable")),
             "a project without an argosy degrades to unavailable, never absent"
         );
+        let reason = prepass
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(reason.contains("run `argosy init`"), "{reason}");
         let text = render_report_text("start_review", &report);
         assert!(text.contains("pattern pre-pass unavailable"), "{text}");
+    }
+
+    /// An unopen store grounds as unavailable too, naming why the service
+    /// could not initialize — code tools keep running without it.
+    #[test]
+    fn an_uninitialized_store_grounds_as_unavailable() {
+        let repo = git_repo_with_change();
+        let config = argosy::config::Config::default();
+        let store = Arc::new(Mutex::new(None));
+        let code = build_code_tools(
+            &config,
+            Arc::new(argosy::decision::Disabled),
+            store,
+            Some("unknown embedding model".into()),
+        );
+        let report = start_review(&code, repo.path());
+        let prepass = &report["prepass"];
+        assert_eq!(prepass["status"], json!("unavailable"));
+        let reason = prepass["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("the argosy service failed to initialize: unknown embedding model"),
+            "{reason}"
+        );
+    }
+
+    /// The 0.10 tools dispatch under their own parameter types: a call
+    /// missing a field names the field, never "unknown tool".
+    #[test]
+    fn new_tools_dispatch_to_their_parameter_types() {
+        let state_root = tempfile::TempDir::new().unwrap();
+        let service = service_over(state_root.path());
+        for tool in ["get_outline", "edit_memory"] {
+            let err = service.execute(tool, json!({})).unwrap_err();
+            assert!(
+                err.contains(&format!("invalid arguments for `{tool}`")),
+                "{err}"
+            );
+            assert!(err.contains("cwd"), "{err}");
+        }
+        // Deletes take `expected_digest`: under the read-path parameters the
+        // field would be ignored and the call would reach the store.
+        let err = service
+            .execute(
+                "delete_memory",
+                json!({ "cwd": "/x", "path": "memory/a", "expected_digest": 7 }),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("invalid arguments for `delete_memory`: invalid type: integer"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn outline_reports_render_sections() {
+        let report = json!({
+            "uri": "argosy://local/memories/gotchas",
+            "lines": 42,
+            "bytes": 1234,
+            "sections": [
+                { "heading_path": "", "level": 0, "start_line": 1, "end_line": 2, "bytes": 80 },
+                {
+                    "heading_path": "Setup › Database",
+                    "level": 2,
+                    "start_line": 3,
+                    "end_line": 20,
+                    "bytes": 900
+                }
+            ]
+        });
+        let text = render_report_text("get_outline", &report);
+        assert_eq!(
+            text,
+            "argosy://local/memories/gotchas — 42 lines, 1234 bytes\n\
+             (before the first heading): lines 1-2 (80 bytes)\n\
+             Setup › Database: lines 3-20 (900 bytes)"
+        );
+        assert_eq!(render_report_text("get_outline", &json!({})), "{}");
+    }
+
+    /// A partial read names the body lines it covers; a whole read is the
+    /// markdown alone.
+    #[test]
+    fn partial_reads_name_their_lines() {
+        let partial = json!({
+            "uri": "argosy://local/memories/x",
+            "content": "body",
+            "lines": { "start": 12, "end": 40 },
+        });
+        assert_eq!(
+            render_report_text("read_document", &partial),
+            "[lines 12-40]\nbody"
+        );
+        let whole = json!({ "uri": "argosy://local/memories/x", "content": "# T\n\nbody" });
+        assert_eq!(render_report_text("read_document", &whole), "# T\n\nbody");
+    }
+
+    #[test]
+    fn edit_reports_render_one_summary_row() {
+        let report = json!({
+            "action": "updated",
+            "uri": "argosy://local/memories/x",
+            "bytes": 12,
+            "indexed": true,
+        });
+        assert_eq!(
+            render_report_text("edit_memory", &report),
+            "updated argosy://local/memories/x (12 bytes)"
+        );
+    }
+
+    /// Hits carry what widens them into a `read_document`: the body lines,
+    /// the heading they sit under, and the passage handle.
+    #[test]
+    fn hits_render_their_lines_and_handle() {
+        let report = json!({
+            "hits": [{
+                "uri": "argosy://local/memories/x",
+                "score": 0.5,
+                "heading_path": "Setup",
+                "start_line": 3,
+                "end_line": 9,
+                "handle": "argosy://local/memories/x#0@abc",
+                "passage": "text",
+            }]
+        });
+        let text = render_report_text("search", &report);
+        assert!(text.contains("  lines 3-9 under Setup\n"), "{text}");
+        assert!(
+            text.contains("handle: argosy://local/memories/x#0@abc"),
+            "{text}"
+        );
+        assert!(text.contains("passage: text"), "{text}");
+
+        let mut bare = report.clone();
+        bare["hits"][0]["heading_path"] = json!("");
+        let text = render_report_text("search", &bare);
+        assert!(text.contains("  lines 3-9\n"), "{text}");
     }
 }
